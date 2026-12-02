@@ -43,19 +43,29 @@ class CloudSyncEngine(
     private val filesDir: File,
     private val clock: SyncClock = SyncClock.SYSTEM,
     private val shouldPersistBaseline: () -> Boolean = { true },
+    private val baselineFileName: String = CloudSyncSchema.SYNC_STATE_FILE_NAME,
+    private val expectedServerUrl: String? = null,
+    private val expectedUsername: String? = null,
+    private val connectingProgressMessage: String? = null,
 ) {
     private val savesDir: File get() = File(filesDir, CloudSyncSchema.SAVES_FOLDER_NAME)
     private val systemFile: File get() = File(filesDir, CloudSyncSchema.SYSTEM_FILE_NAME)
     private val locksFile: File get() = File(savesDir, CloudSyncSchema.LOCKS_FILE_NAME)
-    private val baselineFile: File get() = File(filesDir, CloudSyncSchema.SYNC_STATE_FILE_NAME)
+    private val baselineFile: File get() = File(filesDir, baselineFileName)
     private val conflictsBackupDir: File get() = File(filesDir, CloudSyncSchema.CONFLICTS_BACKUP_DIR_NAME)
 
     suspend fun syncAll(onProgress: (String) -> Unit = {}): SyncResult {
         savesDir.mkdirs()
         val initialState = loadBaselineState()
-        val entries = initialState.entries.toMutableMap()
-        var activeRootFolderId: String? = initialState.rootFolderId
-        var activeSavesFolderId: String? = initialState.savesFolderId
+        val serverChanged = (expectedServerUrl != null &&
+            initialState.serverUrl != null &&
+            initialState.serverUrl != expectedServerUrl) ||
+            (expectedUsername != null &&
+                initialState.username != null &&
+                initialState.username != expectedUsername)
+        val entries = if (serverChanged) mutableMapOf() else initialState.entries.toMutableMap()
+        var activeRootFolderId: String? = if (serverChanged) null else initialState.rootFolderId
+        var activeSavesFolderId: String? = if (serverChanged) null else initialState.savesFolderId
 
         var uploaded = 0
         var downloaded = 0
@@ -69,7 +79,7 @@ class CloudSyncEngine(
         val errors = mutableListOf<String>()
 
         try {
-            onProgress(Wa2I18n.s.syncProgressConnecting)
+            onProgress(connectingProgressMessage ?: Wa2I18n.s.syncProgressConnecting)
             val rootFolder = driveApi.findOrCreateFolder(CloudSyncSchema.ROOT_FOLDER_NAME, parentId = null)
             // Account switch / recreated root folder guard: if the Drive root folder ID changed,
             // old baseline entries belong to a different/deleted folder and must be cleared so
@@ -93,6 +103,18 @@ class CloudSyncEngine(
 
             val rootChildren = indexByNameLatest(driveApi.listChildren(rootFolder.id))
             val savesChildren = indexByNameLatest(driveApi.listChildren(savesFolder.id))
+
+            // Wiped/recreated remote folder guard for path-based backends (WebDAV):
+            // Because WebDAV folder IDs are stable paths (`WA2Port Sync`, `WA2Port Sync/saves`),
+            // wiping the remote folder (or switching accounts at the same URL) won't change folder IDs.
+            // If we have a non-empty baseline yet the remote has neither `system.json` nor any files
+            // under `saves/`, treat it as a fresh remote so local saves are safely re-uploaded instead of deleted.
+            val isPathBasedBackend = expectedServerUrl != null || driveApi is WebDavApi
+            val remoteRootHasSystem = rootChildren[CloudSyncSchema.SYSTEM_FILE_NAME]?.takeIf { !it.isFolder } != null
+            val remoteSavesHasFiles = savesChildren.values.any { !it.isFolder }
+            if (isPathBasedBackend && entries.isNotEmpty() && !remoteRootHasSystem && !remoteSavesHasFiles) {
+                entries.clear()
+            }
 
             // Capture local locks before syncing slots so locally locked slots are never silently
             // overwritten or deleted by remote changes.
@@ -180,6 +202,8 @@ class CloudSyncEngine(
                 saveBaselineState(
                     SyncBaselineState(
                         version = 1,
+                        serverUrl = expectedServerUrl ?: initialState.serverUrl,
+                        username = expectedUsername ?: initialState.username,
                         rootFolderId = activeRootFolderId,
                         savesFolderId = activeSavesFolderId,
                         entries = entries,
@@ -245,10 +269,11 @@ class CloudSyncEngine(
                         modifiedTimeMs = saveTs.takeIf { it > 0L },
                     )
                     entries[conflict.relativePath] = SyncBaselineEntry(
-                        baseMd5 = uploadedFile.md5Checksum ?: md5,
+                        baseMd5 = md5,
                         remoteFileId = uploadedFile.id,
                         remoteModifiedMs = uploadedFile.modifiedTimeMs,
                         localSaveTsMs = saveTs,
+                        remoteToken = uploadedFile.md5Checksum,
                     )
                     uploaded++
                 } else {
@@ -264,7 +289,7 @@ class CloudSyncEngine(
                     val remoteBytes = conflict.remote.bytes
                         ?: conflict.remoteFileId?.let { driveApi.downloadFile(it) }
                         ?: error("Cloud file content missing for ${conflict.relativePath}")
-                    val remoteMd5 = conflict.remote.md5 ?: md5Hex(remoteBytes)
+                    val remoteMd5 = md5Hex(remoteBytes)
                     if (localFile.isFile) {
                         writeConflictBackup(conflict.relativePath, localFile.readBytes())
                     }
@@ -279,6 +304,7 @@ class CloudSyncEngine(
                         remoteFileId = conflict.remoteFileId ?: "",
                         remoteModifiedMs = conflict.remoteModifiedMs,
                         localSaveTsMs = saveTs,
+                        remoteToken = conflict.remote.md5,
                     )
                     downloaded++
                     if (conflict.isSystemFile) systemUpdated = true else savesUpdated = true
@@ -306,7 +332,13 @@ class CloudSyncEngine(
         }
 
         if (shouldPersistBaseline()) {
-            saveBaselineState(state.copy(entries = entries))
+            saveBaselineState(
+                state.copy(
+                    serverUrl = expectedServerUrl ?: state.serverUrl,
+                    username = expectedUsername ?: state.username,
+                    entries = entries,
+                ),
+            )
         }
 
         return ResolveConflictOutcome(
@@ -331,6 +363,27 @@ class CloudSyncEngine(
         val localChanged: Boolean = false,
         val conflict: SyncConflict? = null,
     )
+
+    /**
+     * Checks whether [remote] is unchanged relative to [baseEntry]:
+     * - When [downloadedRemoteMd5] is known, compare against true content [SyncBaselineEntry.baseMd5].
+     * - Otherwise compare the server-reported token (`remote.md5Checksum`) against either `baseMd5`
+     *   (content-MD5 servers like Google Drive / Cloudflare R2) or `remoteToken` (opaque/metadata
+     *   ETag servers like Nextcloud / ownCloud).
+     */
+    private fun isRemoteUnchangedSinceBaseline(
+        remote: DriveFile,
+        baseEntry: SyncBaselineEntry?,
+        downloadedRemoteMd5: String? = null,
+    ): Boolean {
+        if (baseEntry == null) return false
+        if (downloadedRemoteMd5 != null) {
+            return downloadedRemoteMd5.equals(baseEntry.baseMd5, ignoreCase = true)
+        }
+        val tag = remote.md5Checksum ?: return false
+        return tag.equals(baseEntry.baseMd5, ignoreCase = true) ||
+            (baseEntry.remoteToken != null && tag.equals(baseEntry.remoteToken, ignoreCase = true))
+    }
 
     private suspend fun syncSystemFile(
         remoteFile: DriveFile?,
@@ -361,10 +414,11 @@ class CloudSyncEngine(
                 modifiedTimeMs = systemFile.lastModified().takeIf { it > 0L },
             )
             entries[relPath] = SyncBaselineEntry(
-                baseMd5 = uploadedFile.md5Checksum ?: localMd5,
+                baseMd5 = localMd5,
                 remoteFileId = uploadedFile.id,
                 remoteModifiedMs = uploadedFile.modifiedTimeMs,
                 localSaveTsMs = systemFile.lastModified(),
+                remoteToken = uploadedFile.md5Checksum,
             )
             return ItemSyncOutcome(uploaded = 1)
         }
@@ -374,13 +428,14 @@ class CloudSyncEngine(
             if (!isLocalUnchanged(systemFile, expectedMd5 = null)) {
                 return ItemSyncOutcome(skipped = 1)
             }
-            val md5 = remoteFile.md5Checksum ?: md5Hex(bytes)
+            val md5 = md5Hex(bytes)
             writeFileAtomic(systemFile, bytes)
             entries[relPath] = SyncBaselineEntry(
                 baseMd5 = md5,
                 remoteFileId = remoteFile.id,
                 remoteModifiedMs = remoteFile.modifiedTimeMs,
                 localSaveTsMs = remoteFile.modifiedTimeMs,
+                remoteToken = remoteFile.md5Checksum,
             )
             return ItemSyncOutcome(downloaded = 1, localChanged = true)
         }
@@ -390,18 +445,23 @@ class CloudSyncEngine(
         val localBytes = systemFile.readBytes()
         val localMd5 = md5Hex(localBytes)
         var remoteBytesCache: ByteArray? = null
-        val remoteMd5 = remote.md5Checksum ?: run {
+        var downloadedMd5: String? = null
+        if (remote.md5Checksum == null) {
             val dl = driveApi.downloadFile(remote.id)
             remoteBytesCache = dl
-            md5Hex(dl)
+            downloadedMd5 = md5Hex(dl)
         }
+        val effectiveRemoteMd5 = downloadedMd5 ?: remote.md5Checksum!!
 
-        if (localMd5.equals(remoteMd5, ignoreCase = true)) {
+        if (localMd5.equals(effectiveRemoteMd5, ignoreCase = true) ||
+            (baseMd5 != null && localMd5.equals(baseMd5, ignoreCase = true) && isRemoteUnchangedSinceBaseline(remote, baseEntry, downloadedMd5))
+        ) {
             entries[relPath] = SyncBaselineEntry(
                 baseMd5 = localMd5,
                 remoteFileId = remote.id,
                 remoteModifiedMs = remote.modifiedTimeMs,
                 localSaveTsMs = systemFile.lastModified(),
+                remoteToken = remote.md5Checksum,
             )
             return ItemSyncOutcome(skipped = 1)
         }
@@ -409,22 +469,33 @@ class CloudSyncEngine(
         // Fast-forward: only remote changed since baseline.
         if (baseMd5 != null && localMd5.equals(baseMd5, ignoreCase = true)) {
             val bytes = remoteBytesCache ?: driveApi.downloadFile(remote.id)
+            val actualMd5 = downloadedMd5 ?: md5Hex(bytes)
+            if (actualMd5.equals(localMd5, ignoreCase = true)) {
+                entries[relPath] = SyncBaselineEntry(
+                    baseMd5 = localMd5,
+                    remoteFileId = remote.id,
+                    remoteModifiedMs = remote.modifiedTimeMs,
+                    localSaveTsMs = systemFile.lastModified(),
+                    remoteToken = remote.md5Checksum,
+                )
+                return ItemSyncOutcome(skipped = 1)
+            }
             if (!isLocalUnchanged(systemFile, expectedMd5 = localMd5)) {
                 return ItemSyncOutcome(skipped = 1)
             }
-            val actualMd5 = remote.md5Checksum ?: md5Hex(bytes)
             writeFileAtomic(systemFile, bytes)
             entries[relPath] = SyncBaselineEntry(
                 baseMd5 = actualMd5,
                 remoteFileId = remote.id,
                 remoteModifiedMs = remote.modifiedTimeMs,
                 localSaveTsMs = remote.modifiedTimeMs,
+                remoteToken = remote.md5Checksum,
             )
             return ItemSyncOutcome(downloaded = 1, localChanged = true)
         }
 
         // Fast-forward: only local changed since baseline.
-        if (baseMd5 != null && remoteMd5.equals(baseMd5, ignoreCase = true)) {
+        if (baseMd5 != null && isRemoteUnchangedSinceBaseline(remote, baseEntry, downloadedMd5)) {
             val uploadedFile = driveApi.uploadFile(
                 parentId = rootFolderId,
                 name = CloudSyncSchema.SYSTEM_FILE_NAME,
@@ -434,16 +505,47 @@ class CloudSyncEngine(
                 modifiedTimeMs = systemFile.lastModified().takeIf { it > 0L },
             )
             entries[relPath] = SyncBaselineEntry(
-                baseMd5 = uploadedFile.md5Checksum ?: localMd5,
+                baseMd5 = localMd5,
                 remoteFileId = uploadedFile.id,
                 remoteModifiedMs = uploadedFile.modifiedTimeMs,
                 localSaveTsMs = systemFile.lastModified(),
+                remoteToken = uploadedFile.md5Checksum,
             )
             return ItemSyncOutcome(uploaded = 1)
         }
 
-        // Both changed (or first sync with differing files): perform lossless union merge.
+        // Both changed (or first sync with differing tokens): verify actual remote content before merging.
         val remoteBytes = remoteBytesCache ?: driveApi.downloadFile(remote.id)
+        val actualRemoteMd5 = downloadedMd5 ?: md5Hex(remoteBytes)
+        if (localMd5.equals(actualRemoteMd5, ignoreCase = true)) {
+            entries[relPath] = SyncBaselineEntry(
+                baseMd5 = localMd5,
+                remoteFileId = remote.id,
+                remoteModifiedMs = remote.modifiedTimeMs,
+                localSaveTsMs = systemFile.lastModified(),
+                remoteToken = remote.md5Checksum,
+            )
+            return ItemSyncOutcome(skipped = 1)
+        }
+        if (baseMd5 != null && actualRemoteMd5.equals(baseMd5, ignoreCase = true)) {
+            val uploadedFile = driveApi.uploadFile(
+                parentId = rootFolderId,
+                name = CloudSyncSchema.SYSTEM_FILE_NAME,
+                mimeType = JSON_MIME,
+                content = localBytes,
+                existingFileId = remote.id,
+                modifiedTimeMs = systemFile.lastModified().takeIf { it > 0L },
+            )
+            entries[relPath] = SyncBaselineEntry(
+                baseMd5 = localMd5,
+                remoteFileId = uploadedFile.id,
+                remoteModifiedMs = uploadedFile.modifiedTimeMs,
+                localSaveTsMs = systemFile.lastModified(),
+                remoteToken = uploadedFile.md5Checksum,
+            )
+            return ItemSyncOutcome(uploaded = 1)
+        }
+
         val mergedText = SystemDataMerger.mergeJson(
             localText = localBytes.toString(Charsets.UTF_8),
             remoteText = remoteBytes.toString(Charsets.UTF_8),
@@ -462,7 +564,7 @@ class CloudSyncEngine(
                     ),
                     remote = ConflictSideInfo.fromRaw(
                         bytes = remoteBytes,
-                        md5 = remoteMd5,
+                        md5 = actualRemoteMd5,
                         timestampMs = remote.modifiedTimeMs,
                         summary = Wa2I18n.s.syncSystemCloudSummary(remoteBytes.size),
                     ),
@@ -482,7 +584,7 @@ class CloudSyncEngine(
             }
             writeFileAtomic(systemFile, mergedBytes)
         }
-        val remoteNeedsUpload = !mergedMd5.equals(remoteMd5, ignoreCase = true)
+        val remoteNeedsUpload = !mergedMd5.equals(actualRemoteMd5, ignoreCase = true)
         val finalRemote = if (remoteNeedsUpload) {
             driveApi.uploadFile(
                 parentId = rootFolderId,
@@ -496,10 +598,11 @@ class CloudSyncEngine(
             remote
         }
         entries[relPath] = SyncBaselineEntry(
-            baseMd5 = finalRemote.md5Checksum ?: mergedMd5,
+            baseMd5 = mergedMd5,
             remoteFileId = finalRemote.id,
             remoteModifiedMs = finalRemote.modifiedTimeMs,
             localSaveTsMs = clock.nowMs(),
+            remoteToken = finalRemote.md5Checksum,
         )
         return ItemSyncOutcome(
             uploaded = if (remoteNeedsUpload) 1 else 0,
@@ -521,7 +624,8 @@ class CloudSyncEngine(
     ): ItemSyncOutcome {
         val localExists = localFile.isFile
         val remoteExists = remoteFile != null
-        val baseMd5 = entries[relPath]?.baseMd5
+        val baseEntry = entries[relPath]
+        val baseMd5 = baseEntry?.baseMd5
 
         // Case 4: Both absent.
         if (!localExists && !remoteExists) {
@@ -546,10 +650,11 @@ class CloudSyncEngine(
                     modifiedTimeMs = localMeta.timestampMs.takeIf { it > 0L },
                 )
                 entries[relPath] = SyncBaselineEntry(
-                    baseMd5 = uploaded.md5Checksum ?: localMd5,
+                    baseMd5 = localMd5,
                     remoteFileId = uploaded.id,
                     remoteModifiedMs = uploaded.modifiedTimeMs,
                     localSaveTsMs = localMeta.timestampMs,
+                    remoteToken = uploaded.md5Checksum,
                 )
                 return ItemSyncOutcome(uploaded = 1)
             }
@@ -598,19 +703,15 @@ class CloudSyncEngine(
         if (!localExists && remoteExists) {
             val remote = remoteFile!!
             var remoteBytesCache: ByteArray? = null
-            val remoteMd5 = remote.md5Checksum ?: run {
-                val dl = driveApi.downloadFile(remote.id)
-                remoteBytesCache = dl
-                md5Hex(dl)
-            }
+            var downloadedMd5: String? = null
 
             if (baseMd5 == null) {
                 // Brand-new remote save -> fast-forward download.
-                val bytes = remoteBytesCache ?: driveApi.downloadFile(remote.id)
+                val bytes = driveApi.downloadFile(remote.id)
                 if (!isLocalUnchanged(localFile, expectedMd5 = null)) {
                     return ItemSyncOutcome(skipped = 1)
                 }
-                val actualMd5 = remote.md5Checksum ?: md5Hex(bytes)
+                val actualMd5 = md5Hex(bytes)
                 val remoteMeta = SavePreviewParser.parse(bytes, remote.modifiedTimeMs)
                 writeFileAtomic(localFile, bytes)
                 entries[relPath] = SyncBaselineEntry(
@@ -618,19 +719,28 @@ class CloudSyncEngine(
                     remoteFileId = remote.id,
                     remoteModifiedMs = remote.modifiedTimeMs,
                     localSaveTsMs = remoteMeta.timestampMs,
+                    remoteToken = remote.md5Checksum,
                 )
                 return ItemSyncOutcome(downloaded = 1, localChanged = true)
             }
 
-            if (remoteMd5.equals(baseMd5, ignoreCase = true)) {
+            if (isRemoteUnchangedSinceBaseline(remote, baseEntry)) {
                 // Local deleted while remote unchanged -> propagate delete to Drive.
                 driveApi.deleteFile(remote.id)
                 entries.remove(relPath)
                 return ItemSyncOutcome(deletedRemote = 1)
             }
 
-            // Remote modified while local deleted -> modify-vs-delete conflict.
+            // Verify actual remote bytes (handles null ETag or rotated metadata ETag).
             val remoteBytes = remoteBytesCache ?: driveApi.downloadFile(remote.id)
+            downloadedMd5 = md5Hex(remoteBytes)
+            if (downloadedMd5.equals(baseMd5, ignoreCase = true)) {
+                driveApi.deleteFile(remote.id)
+                entries.remove(relPath)
+                return ItemSyncOutcome(deletedRemote = 1)
+            }
+
+            // Remote modified while local deleted -> modify-vs-delete conflict.
             val remoteMeta = SavePreviewParser.parse(remoteBytes, remote.modifiedTimeMs)
             return ItemSyncOutcome(
                 conflict = SyncConflict(
@@ -638,7 +748,7 @@ class CloudSyncEngine(
                     slot = slot,
                     reason = ConflictReason.MODIFY_VS_DELETE,
                     local = ConflictSideInfo.deleted(),
-                    remote = ConflictSideInfo.fromSave(remoteBytes, remoteMd5, remoteMeta),
+                    remote = ConflictSideInfo.fromSave(remoteBytes, downloadedMd5, remoteMeta),
                     remoteFileId = remote.id,
                     remoteModifiedMs = remote.modifiedTimeMs,
                     parentFolderId = savesFolderId,
@@ -652,19 +762,24 @@ class CloudSyncEngine(
         val localMd5 = md5Hex(localBytes)
         val localMeta = SavePreviewParser.parse(localBytes, localFile.lastModified())
         var remoteBytesCache: ByteArray? = null
-        val remoteMd5 = remote.md5Checksum ?: run {
+        var downloadedMd5: String? = null
+        if (remote.md5Checksum == null) {
             val dl = driveApi.downloadFile(remote.id)
             remoteBytesCache = dl
-            md5Hex(dl)
+            downloadedMd5 = md5Hex(dl)
         }
+        val effectiveRemoteMd5 = downloadedMd5 ?: remote.md5Checksum!!
 
-        // 1a. Identical MD5 -> no-op, update baseline.
-        if (localMd5.equals(remoteMd5, ignoreCase = true)) {
+        // 1a. Identical MD5 or neither side changed since baseline -> no-op, update baseline.
+        if (localMd5.equals(effectiveRemoteMd5, ignoreCase = true) ||
+            (baseMd5 != null && localMd5.equals(baseMd5, ignoreCase = true) && isRemoteUnchangedSinceBaseline(remote, baseEntry, downloadedMd5))
+        ) {
             entries[relPath] = SyncBaselineEntry(
                 baseMd5 = localMd5,
                 remoteFileId = remote.id,
                 remoteModifiedMs = remote.modifiedTimeMs,
                 localSaveTsMs = localMeta.timestampMs,
+                remoteToken = remote.md5Checksum,
             )
             return ItemSyncOutcome(skipped = 1)
         }
@@ -672,7 +787,17 @@ class CloudSyncEngine(
         // 1b. Fast-forward remote -> local (only remote changed since baseline).
         if (baseMd5 != null && localMd5.equals(baseMd5, ignoreCase = true)) {
             val remoteBytes = remoteBytesCache ?: driveApi.downloadFile(remote.id)
-            val actualMd5 = remote.md5Checksum ?: md5Hex(remoteBytes)
+            val actualMd5 = downloadedMd5 ?: md5Hex(remoteBytes)
+            if (actualMd5.equals(localMd5, ignoreCase = true)) {
+                entries[relPath] = SyncBaselineEntry(
+                    baseMd5 = localMd5,
+                    remoteFileId = remote.id,
+                    remoteModifiedMs = remote.modifiedTimeMs,
+                    localSaveTsMs = localMeta.timestampMs,
+                    remoteToken = remote.md5Checksum,
+                )
+                return ItemSyncOutcome(skipped = 1)
+            }
             val remoteMeta = SavePreviewParser.parse(remoteBytes, remote.modifiedTimeMs)
             if (isLocallyLocked) {
                 return ItemSyncOutcome(
@@ -697,12 +822,13 @@ class CloudSyncEngine(
                 remoteFileId = remote.id,
                 remoteModifiedMs = remote.modifiedTimeMs,
                 localSaveTsMs = remoteMeta.timestampMs,
+                remoteToken = remote.md5Checksum,
             )
             return ItemSyncOutcome(downloaded = 1, localChanged = true)
         }
 
         // 1c. Fast-forward local -> remote (only local changed since baseline).
-        if (baseMd5 != null && remoteMd5.equals(baseMd5, ignoreCase = true)) {
+        if (baseMd5 != null && isRemoteUnchangedSinceBaseline(remote, baseEntry, downloadedMd5)) {
             val uploaded = driveApi.uploadFile(
                 parentId = savesFolderId,
                 name = fileName,
@@ -712,17 +838,47 @@ class CloudSyncEngine(
                 modifiedTimeMs = localMeta.timestampMs.takeIf { it > 0L },
             )
             entries[relPath] = SyncBaselineEntry(
-                baseMd5 = uploaded.md5Checksum ?: localMd5,
+                baseMd5 = localMd5,
                 remoteFileId = uploaded.id,
                 remoteModifiedMs = uploaded.modifiedTimeMs,
                 localSaveTsMs = localMeta.timestampMs,
+                remoteToken = uploaded.md5Checksum,
             )
             return ItemSyncOutcome(uploaded = 1)
         }
 
-        // 1d. Both changed (or first sync with differing files): evaluate conflict policy.
+        // 1d. Both changed (or first sync with differing tokens): verify actual remote content first.
         val remoteBytes = remoteBytesCache ?: driveApi.downloadFile(remote.id)
-        val actualRemoteMd5 = remote.md5Checksum ?: md5Hex(remoteBytes)
+        val actualRemoteMd5 = downloadedMd5 ?: md5Hex(remoteBytes)
+        if (localMd5.equals(actualRemoteMd5, ignoreCase = true)) {
+            entries[relPath] = SyncBaselineEntry(
+                baseMd5 = localMd5,
+                remoteFileId = remote.id,
+                remoteModifiedMs = remote.modifiedTimeMs,
+                localSaveTsMs = localMeta.timestampMs,
+                remoteToken = remote.md5Checksum,
+            )
+            return ItemSyncOutcome(skipped = 1)
+        }
+        if (baseMd5 != null && actualRemoteMd5.equals(baseMd5, ignoreCase = true)) {
+            val uploaded = driveApi.uploadFile(
+                parentId = savesFolderId,
+                name = fileName,
+                mimeType = JSON_MIME,
+                content = localBytes,
+                existingFileId = remote.id,
+                modifiedTimeMs = localMeta.timestampMs.takeIf { it > 0L },
+            )
+            entries[relPath] = SyncBaselineEntry(
+                baseMd5 = localMd5,
+                remoteFileId = uploaded.id,
+                remoteModifiedMs = uploaded.modifiedTimeMs,
+                localSaveTsMs = localMeta.timestampMs,
+                remoteToken = uploaded.md5Checksum,
+            )
+            return ItemSyncOutcome(uploaded = 1)
+        }
+
         val remoteMeta = SavePreviewParser.parse(remoteBytes, remote.modifiedTimeMs)
 
         return when (val decision = SaveConflictEvaluator.evaluate(localMeta, remoteMeta, isLocallyLocked)) {
@@ -736,10 +892,11 @@ class CloudSyncEngine(
                     modifiedTimeMs = localMeta.timestampMs.takeIf { it > 0L },
                 )
                 entries[relPath] = SyncBaselineEntry(
-                    baseMd5 = uploaded.md5Checksum ?: localMd5,
+                    baseMd5 = localMd5,
                     remoteFileId = uploaded.id,
                     remoteModifiedMs = uploaded.modifiedTimeMs,
                     localSaveTsMs = localMeta.timestampMs,
+                    remoteToken = uploaded.md5Checksum,
                 )
                 ItemSyncOutcome(uploaded = 1, autoResolved = 1)
             }
@@ -755,6 +912,7 @@ class CloudSyncEngine(
                     remoteFileId = remote.id,
                     remoteModifiedMs = remote.modifiedTimeMs,
                     localSaveTsMs = remoteMeta.timestampMs,
+                    remoteToken = remote.md5Checksum,
                 )
                 ItemSyncOutcome(downloaded = 1, autoResolved = 1, localChanged = true)
             }
@@ -794,7 +952,7 @@ class CloudSyncEngine(
         if (localDoc == null && remoteFile != null) {
             val remoteBytes = driveApi.downloadFile(remoteFile.id)
             val remoteDoc = LocksCodec.decodeOrNull(remoteBytes) ?: return ItemSyncOutcome(skipped = 1)
-            val remoteMd5 = remoteFile.md5Checksum ?: md5Hex(remoteBytes)
+            val remoteMd5 = md5Hex(remoteBytes)
             writeFileAtomic(locksFile, remoteBytes)
             applyLocalLockedSlots(remoteDoc.lockedSlots)
             entries[relPath] = SyncBaselineEntry(
@@ -802,6 +960,7 @@ class CloudSyncEngine(
                 remoteFileId = remoteFile.id,
                 remoteModifiedMs = remoteFile.modifiedTimeMs,
                 localSaveTsMs = remoteDoc.updatedAtMs,
+                remoteToken = remoteFile.md5Checksum,
             )
             return ItemSyncOutcome(downloaded = 1, localChanged = true)
         }
@@ -826,36 +985,52 @@ class CloudSyncEngine(
                 modifiedTimeMs = localDoc!!.updatedAtMs.takeIf { it > 0L },
             )
             entries[relPath] = SyncBaselineEntry(
-                baseMd5 = uploaded.md5Checksum ?: localMd5,
+                baseMd5 = localMd5,
                 remoteFileId = uploaded.id,
                 remoteModifiedMs = uploaded.modifiedTimeMs,
                 localSaveTsMs = localDoc.updatedAtMs,
+                remoteToken = uploaded.md5Checksum,
             )
             return ItemSyncOutcome(uploaded = 1)
         }
 
         // Both local and remote locks.json exist.
         var remoteBytesCache: ByteArray? = null
-        val remoteMd5 = remoteFile.md5Checksum ?: run {
+        var downloadedMd5: String? = null
+        if (remoteFile.md5Checksum == null) {
             val dl = driveApi.downloadFile(remoteFile.id)
             remoteBytesCache = dl
-            md5Hex(dl)
+            downloadedMd5 = md5Hex(dl)
         }
+        val effectiveRemoteMd5 = downloadedMd5 ?: remoteFile.md5Checksum!!
 
-        if (localMd5.equals(remoteMd5, ignoreCase = true)) {
+        if (localMd5.equals(effectiveRemoteMd5, ignoreCase = true) ||
+            (baseMd5 != null && localMd5.equals(baseMd5, ignoreCase = true) && isRemoteUnchangedSinceBaseline(remoteFile, baseEntry, downloadedMd5))
+        ) {
             entries[relPath] = SyncBaselineEntry(
                 baseMd5 = localMd5,
                 remoteFileId = remoteFile.id,
                 remoteModifiedMs = remoteFile.modifiedTimeMs,
                 localSaveTsMs = localDoc!!.updatedAtMs,
+                remoteToken = remoteFile.md5Checksum,
             )
             return ItemSyncOutcome(skipped = 1)
         }
 
         if (baseMd5 != null && localMd5.equals(baseMd5, ignoreCase = true)) {
             val remoteBytes = remoteBytesCache ?: driveApi.downloadFile(remoteFile.id)
+            val actualMd5 = downloadedMd5 ?: md5Hex(remoteBytes)
+            if (actualMd5.equals(localMd5, ignoreCase = true)) {
+                entries[relPath] = SyncBaselineEntry(
+                    baseMd5 = localMd5,
+                    remoteFileId = remoteFile.id,
+                    remoteModifiedMs = remoteFile.modifiedTimeMs,
+                    localSaveTsMs = localDoc!!.updatedAtMs,
+                    remoteToken = remoteFile.md5Checksum,
+                )
+                return ItemSyncOutcome(skipped = 1)
+            }
             val remoteDoc = LocksCodec.decodeOrNull(remoteBytes) ?: return ItemSyncOutcome(skipped = 1)
-            val actualMd5 = remoteFile.md5Checksum ?: md5Hex(remoteBytes)
             writeFileAtomic(locksFile, remoteBytes)
             applyLocalLockedSlots(remoteDoc.lockedSlots)
             entries[relPath] = SyncBaselineEntry(
@@ -863,11 +1038,12 @@ class CloudSyncEngine(
                 remoteFileId = remoteFile.id,
                 remoteModifiedMs = remoteFile.modifiedTimeMs,
                 localSaveTsMs = remoteDoc.updatedAtMs,
+                remoteToken = remoteFile.md5Checksum,
             )
             return ItemSyncOutcome(downloaded = 1, localChanged = true)
         }
 
-        if (baseMd5 != null && remoteMd5.equals(baseMd5, ignoreCase = true)) {
+        if (baseMd5 != null && isRemoteUnchangedSinceBaseline(remoteFile, baseEntry, downloadedMd5)) {
             val uploaded = driveApi.uploadFile(
                 parentId = savesFolderId,
                 name = CloudSyncSchema.LOCKS_FILE_NAME,
@@ -877,16 +1053,47 @@ class CloudSyncEngine(
                 modifiedTimeMs = localDoc!!.updatedAtMs.takeIf { it > 0L },
             )
             entries[relPath] = SyncBaselineEntry(
-                baseMd5 = uploaded.md5Checksum ?: localMd5,
+                baseMd5 = localMd5,
                 remoteFileId = uploaded.id,
                 remoteModifiedMs = uploaded.modifiedTimeMs,
                 localSaveTsMs = localDoc.updatedAtMs,
+                remoteToken = uploaded.md5Checksum,
             )
             return ItemSyncOutcome(uploaded = 1)
         }
 
-        // Conflict on saves/locks.json: resolve by updatedAtMs if |diff| >= 5000ms, else union.
+        // Conflict on saves/locks.json: verify actual remote content before merging.
         val remoteBytes = remoteBytesCache ?: driveApi.downloadFile(remoteFile.id)
+        val actualRemoteMd5 = downloadedMd5 ?: md5Hex(remoteBytes)
+        if (localMd5.equals(actualRemoteMd5, ignoreCase = true)) {
+            entries[relPath] = SyncBaselineEntry(
+                baseMd5 = localMd5,
+                remoteFileId = remoteFile.id,
+                remoteModifiedMs = remoteFile.modifiedTimeMs,
+                localSaveTsMs = localDoc!!.updatedAtMs,
+                remoteToken = remoteFile.md5Checksum,
+            )
+            return ItemSyncOutcome(skipped = 1)
+        }
+        if (baseMd5 != null && actualRemoteMd5.equals(baseMd5, ignoreCase = true)) {
+            val uploaded = driveApi.uploadFile(
+                parentId = savesFolderId,
+                name = CloudSyncSchema.LOCKS_FILE_NAME,
+                mimeType = JSON_MIME,
+                content = localBytes,
+                existingFileId = remoteFile.id,
+                modifiedTimeMs = localDoc!!.updatedAtMs.takeIf { it > 0L },
+            )
+            entries[relPath] = SyncBaselineEntry(
+                baseMd5 = localMd5,
+                remoteFileId = uploaded.id,
+                remoteModifiedMs = uploaded.modifiedTimeMs,
+                localSaveTsMs = localDoc.updatedAtMs,
+                remoteToken = uploaded.md5Checksum,
+            )
+            return ItemSyncOutcome(uploaded = 1)
+        }
+
         val remoteDoc = LocksCodec.decodeOrNull(remoteBytes)
         val resolved = if (remoteDoc == null) {
             localDoc!!
@@ -903,7 +1110,7 @@ class CloudSyncEngine(
             applyLocalLockedSlots(resolved.lockedSlots)
         }
 
-        val remoteNeedsUpload = !resolvedMd5.equals(remoteMd5, ignoreCase = true)
+        val remoteNeedsUpload = !resolvedMd5.equals(actualRemoteMd5, ignoreCase = true)
         val finalRemote = if (remoteNeedsUpload) {
             driveApi.uploadFile(
                 parentId = savesFolderId,
@@ -917,10 +1124,11 @@ class CloudSyncEngine(
             remoteFile
         }
         entries[relPath] = SyncBaselineEntry(
-            baseMd5 = finalRemote.md5Checksum ?: resolvedMd5,
+            baseMd5 = resolvedMd5,
             remoteFileId = finalRemote.id,
             remoteModifiedMs = finalRemote.modifiedTimeMs,
             localSaveTsMs = resolved.updatedAtMs,
+            remoteToken = finalRemote.md5Checksum,
         )
         return ItemSyncOutcome(
             uploaded = if (remoteNeedsUpload) 1 else 0,

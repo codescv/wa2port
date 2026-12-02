@@ -577,7 +577,8 @@ object Wa2StringsEn : Wa2Strings {
     override val feedbackValidateInvalid = "Invalid email address"
 
     // ---- Cloud Sync
-    override val syncSectionTitle = "☁ Cloud Sync · Google Drive"
+    override val syncSectionTitle = "☁ Cloud Sync"
+    override val syncProviderLabel = "Provider"
     override val syncConnected = "✓ Connected to Google Drive"
     override val syncSyncing = "Syncing…"
     override fun syncLastSynced(time: String) = " · Last synced $time"
@@ -592,6 +593,22 @@ object Wa2StringsEn : Wa2Strings {
     override val syncSyncNowBtn = "Sync Now"
     override val syncSignOutBtn = "Sign Out"
     override val syncConfirmSignOutBtn = "Confirm Sign Out"
+    override val syncWebDavConnected = "✓ Connected to WebDAV"
+    override val syncWebDavNotConnected = "WebDAV not configured"
+    override val syncWebDavTesting = "Testing WebDAV connection…"
+    override val syncWebDavDesc = "Connect any RFC 4918 WebDAV server (Nextcloud, Nutstore, Cloudflare R2 WebDAV, etc.) to sync saves, locks, and read/CG progress to WA2Port Sync."
+    override val syncWebDavDirInfo = "Folder: WebDAV / WA2Port Sync (cross-platform with iOS)"
+    override val syncWebDavUrlLabel = "Server URL"
+    override val syncWebDavUsernameLabel = "Username"
+    override val syncWebDavPasswordLabel = "Password"
+    override val syncWebDavPasswordSavedHint = "Encrypted & saved (leave blank to keep)"
+    override val syncWebDavConnectBtn = "Test & Connect"
+    override val syncWebDavTestSaveBtn = "Test & Save"
+    override val syncWebDavTestingBtn = "Testing…"
+    override val syncWebDavDisconnectBtn = "Disconnect"
+    override val syncWebDavConfirmDisconnectBtn = "Confirm Disconnect"
+    override val syncWebDavSavedNotice = "✓ WebDAV connected & saved"
+    override val syncWebDavCleartextWarn = "⚠ Cleartext HTTP is blocked on Android (except localhost / emulator); please use HTTPS."
     override val syncAutoLabel = "Auto-Sync"
     override val syncAutoDesc =
         "Syncs automatically on launch, resume, and after saving. Resolves conflicts by timestamp (≥5s difference), or prompts if ambiguous or locally locked."
@@ -641,6 +658,7 @@ object Wa2StringsEn : Wa2Strings {
     }
     override val syncProgressStart = "Starting sync…"
     override val syncProgressConnecting = "Connecting to Google Drive…"
+    override val syncProgressConnectingWebDav = "Connecting to WebDAV…"
     override val syncProgressSystem = "Syncing system data…"
     override fun syncProgressSlot(i: Int, total: Int) = "Syncing saves ($i/$total)…"
     override val syncProgressLocks = "Syncing save locks…"
@@ -651,6 +669,11 @@ object Wa2StringsEn : Wa2Strings {
     override val syncErrSignInFailed = "Google sign-in failed"
     override val syncErrNotSignedIn = "Not signed in to Google Drive"
     override val syncErrSessionExpired = "Google Drive session expired; please sign in again"
+    override val syncErrWebDavNotConfigured = "WebDAV server is not configured"
+    override val syncErrWebDavInvalidUrl = "Invalid WebDAV server URL (must start with https:// or http:// with a valid host)"
+    override fun syncErrWebDavAuth(status: Int) = "WebDAV authentication failed (HTTP $status) — check username and password"
+    override fun syncErrWebDavForbidden(status: Int) = "WebDAV access forbidden (HTTP $status) — check permissions or server path"
+    override fun syncErrWebDavTestFailed(detail: String) = "WebDAV connection failed: $detail"
 
     // ---- Core Network / Validation / Parsing Errors
     override val errCheckUpdateFailed = "Update check failed"

@@ -571,7 +571,8 @@ object Wa2StringsZh : Wa2Strings {
     override val feedbackValidateInvalid = "邮箱格式无效"
 
     // ---- Cloud Sync
-    override val syncSectionTitle = "☁ 云端同步 · Google Drive"
+    override val syncSectionTitle = "☁ 云端同步"
+    override val syncProviderLabel = "同步服务"
     override val syncConnected = "✓ 已连接 Google Drive"
     override val syncSyncing = "正在同步…"
     override fun syncLastSynced(time: String) = " · 上次同步 $time"
@@ -586,6 +587,22 @@ object Wa2StringsZh : Wa2Strings {
     override val syncSyncNowBtn = "立即同步"
     override val syncSignOutBtn = "退出登录"
     override val syncConfirmSignOutBtn = "确认退出"
+    override val syncWebDavConnected = "✓ 已连接 WebDAV"
+    override val syncWebDavNotConnected = "未配置 WebDAV 服务器"
+    override val syncWebDavTesting = "正在测试 WebDAV 连接…"
+    override val syncWebDavDesc = "配置支持 RFC 4918 的 WebDAV 服务器（如 Nextcloud、坚果云、Cloudflare R2 WebDAV 等），将存档与进度同步至 WA2Port Sync。"
+    override val syncWebDavDirInfo = "同步目录：WebDAV / WA2Port Sync（与 iOS 互通）"
+    override val syncWebDavUrlLabel = "服务器地址"
+    override val syncWebDavUsernameLabel = "用户名"
+    override val syncWebDavPasswordLabel = "密码"
+    override val syncWebDavPasswordSavedHint = "已加密保存（留空则保持不变）"
+    override val syncWebDavConnectBtn = "测试并连接"
+    override val syncWebDavTestSaveBtn = "测试并保存"
+    override val syncWebDavTestingBtn = "连接中…"
+    override val syncWebDavDisconnectBtn = "断开连接"
+    override val syncWebDavConfirmDisconnectBtn = "确认断开"
+    override val syncWebDavSavedNotice = "✓ WebDAV 连接成功并已保存"
+    override val syncWebDavCleartextWarn = "⚠ 系统禁止明文 http（仅本机 / 模拟器可用），请使用 https 地址。"
     override val syncAutoLabel = "自动同步"
     override val syncAutoDesc =
         "启动、返回前台以及存档 / 自动存档后自动后台同步。冲突时优先按时间解决（≥5 秒差值），无法自动判断或本地已锁定时弹窗二选一。"
@@ -635,6 +652,7 @@ object Wa2StringsZh : Wa2Strings {
     }
     override val syncProgressStart = "开始同步…"
     override val syncProgressConnecting = "正在连接 Google Drive…"
+    override val syncProgressConnectingWebDav = "正在连接 WebDAV…"
     override val syncProgressSystem = "正在同步系统数据…"
     override fun syncProgressSlot(i: Int, total: Int) = "正在同步存档 ($i/$total)…"
     override val syncProgressLocks = "正在同步存档锁定状态…"
@@ -645,6 +663,11 @@ object Wa2StringsZh : Wa2Strings {
     override val syncErrSignInFailed = "Google 登录失败"
     override val syncErrNotSignedIn = "尚未登录 Google Drive"
     override val syncErrSessionExpired = "Google Drive 登录已过期，请重新登录"
+    override val syncErrWebDavNotConfigured = "尚未配置 WebDAV 服务器"
+    override val syncErrWebDavInvalidUrl = "WebDAV 服务器地址无效（需以 https:// 或 http:// 开头并包含主机名）"
+    override fun syncErrWebDavAuth(status: Int) = "WebDAV 身份验证失败 (HTTP $status)，请检查用户名与密码"
+    override fun syncErrWebDavForbidden(status: Int) = "WebDAV 无访问权限 (HTTP $status)，请检查账号权限或目录路径"
+    override fun syncErrWebDavTestFailed(detail: String) = "WebDAV 连接失败：$detail"
 
     // ---- Core Network / Validation / Parsing Errors
     override val errCheckUpdateFailed = "检查更新失败"

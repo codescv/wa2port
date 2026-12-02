@@ -536,6 +536,7 @@ interface Wa2Strings {
 
     // ---- Cloud Sync
     val syncSectionTitle: String
+    val syncProviderLabel: String
     val syncConnected: String
     val syncSyncing: String
     fun syncLastSynced(time: String): String
@@ -550,6 +551,22 @@ interface Wa2Strings {
     val syncSyncNowBtn: String
     val syncSignOutBtn: String
     val syncConfirmSignOutBtn: String
+    val syncWebDavConnected: String
+    val syncWebDavNotConnected: String
+    val syncWebDavTesting: String
+    val syncWebDavDesc: String
+    val syncWebDavDirInfo: String
+    val syncWebDavUrlLabel: String
+    val syncWebDavUsernameLabel: String
+    val syncWebDavPasswordLabel: String
+    val syncWebDavPasswordSavedHint: String
+    val syncWebDavConnectBtn: String
+    val syncWebDavTestSaveBtn: String
+    val syncWebDavTestingBtn: String
+    val syncWebDavDisconnectBtn: String
+    val syncWebDavConfirmDisconnectBtn: String
+    val syncWebDavSavedNotice: String
+    val syncWebDavCleartextWarn: String
     val syncAutoLabel: String
     val syncAutoDesc: String
     val syncAdvancedToggle: String
@@ -590,6 +607,7 @@ interface Wa2Strings {
     fun syncConflictReason(reason: ConflictReason): String
     val syncProgressStart: String
     val syncProgressConnecting: String
+    val syncProgressConnectingWebDav: String
     val syncProgressSystem: String
     fun syncProgressSlot(i: Int, total: Int): String
     val syncProgressLocks: String
@@ -600,6 +618,11 @@ interface Wa2Strings {
     val syncErrSignInFailed: String
     val syncErrNotSignedIn: String
     val syncErrSessionExpired: String
+    val syncErrWebDavNotConfigured: String
+    val syncErrWebDavInvalidUrl: String
+    fun syncErrWebDavAuth(status: Int): String
+    fun syncErrWebDavForbidden(status: Int): String
+    fun syncErrWebDavTestFailed(detail: String): String
 
     // ---- Core Network / Validation / Parsing Errors
     val errCheckUpdateFailed: String

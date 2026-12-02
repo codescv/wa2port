@@ -47,19 +47,29 @@ fun interface SyncClock {
     }
 }
 
-/** Per-file baseline entry stored inside `<filesDir>/sync_state.json`. */
+/** Active cloud save sync backend. Defaults to [GOOGLE_DRIVE] for backwards compatibility. */
+@Serializable
+enum class SyncProvider {
+    GOOGLE_DRIVE,
+    WEBDAV,
+}
+
+/** Per-file baseline entry stored inside `<filesDir>/sync_state.json` or `sync_state_webdav.json`. */
 @Serializable
 data class SyncBaselineEntry(
     val baseMd5: String,
     val remoteFileId: String,
     val remoteModifiedMs: Long = 0L,
     val localSaveTsMs: Long = 0L,
+    val remoteToken: String? = null,
 )
 
-/** Local sync state persisted to `<filesDir>/sync_state.json`. */
+/** Local sync state persisted per provider (`sync_state.json` / `sync_state_webdav.json`). */
 @Serializable
 data class SyncBaselineState(
     val version: Int = 1,
+    val serverUrl: String? = null,
+    val username: String? = null,
     val rootFolderId: String? = null,
     val savesFolderId: String? = null,
     val entries: Map<String, SyncBaselineEntry> = emptyMap(),
@@ -196,11 +206,17 @@ data class SyncResult(
 }
 
 data class SyncUiState(
+    val activeProvider: SyncProvider = SyncProvider.GOOGLE_DRIVE,
     val isSignedIn: Boolean = false,
     val accountEmail: String = "",
     val accountName: String = "",
     val clientId: String = "",
     val isSigningIn: Boolean = false,
+    val webDavUrl: String = "",
+    val webDavUsername: String = "",
+    val hasWebDavPassword: Boolean = false,
+    val isWebDavConnected: Boolean = false,
+    val isTestingWebDav: Boolean = false,
     val isSyncing: Boolean = false,
     val isResolvingConflict: Boolean = false,
     val progressMessage: String? = null,
@@ -208,7 +224,13 @@ data class SyncUiState(
     val lastSyncedAtMs: Long = 0L,
     val lastError: String? = null,
     val pendingConflicts: List<SyncConflict> = emptyList(),
-)
+) {
+    val isActiveProviderConnected: Boolean
+        get() = when (activeProvider) {
+            SyncProvider.GOOGLE_DRIVE -> isSignedIn
+            SyncProvider.WEBDAV -> isWebDavConnected
+        }
+}
 
 internal fun md5Hex(bytes: ByteArray): String {
     val digest = MessageDigest.getInstance("MD5").digest(bytes)
@@ -250,13 +272,21 @@ internal fun parseRfc3339Ms(raw: String?): Long {
 internal fun formatRfc3339(epochMs: Long): String = Instant.ofEpochMilli(epochMs).toString()
 
 private val SECRET_QUERY_OR_JSON_REGEX = Regex(
-    """(?i)(access_token|refresh_token|client_secret|code_verifier|Authorization)\s*([=:])\s*([^\s&",}]+)""",
+    """(?i)(access_token|refresh_token|client_secret|code_verifier|password|Authorization)\s*([=:])\s*((?:Basic|Bearer)\s+)?([^\s&",}]+)""",
 )
 
-internal fun redactSecrets(input: String): String =
-    SECRET_QUERY_OR_JSON_REGEX.replace(input) { m ->
+private val URL_USERINFO_REGEX = Regex(
+    """(?i)(https?://)([^/\s@]+)@""",
+)
+
+internal fun redactSecrets(input: String): String {
+    val pass1 = SECRET_QUERY_OR_JSON_REGEX.replace(input) { m ->
         "${m.groupValues[1]}${m.groupValues[2]}<redacted>"
     }
+    return URL_USERINFO_REGEX.replace(pass1) { m ->
+        "${m.groupValues[1]}<redacted>@"
+    }
+}
 
 internal fun writeFileAtomic(target: File, bytes: ByteArray) {
     target.parentFile?.mkdirs()

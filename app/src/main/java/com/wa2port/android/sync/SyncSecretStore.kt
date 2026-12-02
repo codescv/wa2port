@@ -13,6 +13,16 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 @Serializable
+data class StoredWebDavCredentials(
+    val serverUrl: String = "",
+    val username: String = "",
+    val password: String = "",
+    val connected: Boolean = false,
+) {
+    val isConfigured: Boolean get() = connected && serverUrl.isNotBlank()
+}
+
+@Serializable
 data class StoredOAuthCredentials(
     val clientId: String = "",
     val clientSecret: String = "",
@@ -21,25 +31,49 @@ data class StoredOAuthCredentials(
     val expiresAtMs: Long = 0L,
     val accountEmail: String = "",
     val accountName: String = "",
+    val activeProvider: SyncProvider = SyncProvider.GOOGLE_DRIVE,
+    val webDav: StoredWebDavCredentials = StoredWebDavCredentials(),
 ) {
     val isSignedIn: Boolean get() = refreshToken.isNotBlank() || accessToken.isNotBlank()
+
+    val isActiveProviderConnected: Boolean
+        get() = when (activeProvider) {
+            SyncProvider.GOOGLE_DRIVE -> isSignedIn
+            SyncProvider.WEBDAV -> webDav.isConfigured
+        }
 }
 
 /**
- * Storage boundary for OAuth client credentials and tokens.
+ * Storage boundary for cloud sync credentials (Google Drive OAuth tokens and WebDAV secrets).
  * Production uses [AndroidKeystoreSyncSecretStore]; JVM unit tests use [InMemorySyncSecretStore].
  */
 interface SyncSecretStore {
     fun load(): StoredOAuthCredentials
     fun save(credentials: StoredOAuthCredentials)
 
-    /** Clears OAuth tokens and user identity while preserving configured OAuth client ID/secret. */
+    /** Clears Google Drive OAuth tokens and user identity while preserving OAuth client ID/secret and WebDAV credentials. */
     fun clearTokens() {
         val current = load()
         save(
-            StoredOAuthCredentials(
-                clientId = current.clientId,
-                clientSecret = current.clientSecret,
+            current.copy(
+                accessToken = "",
+                refreshToken = "",
+                expiresAtMs = 0L,
+                accountEmail = "",
+                accountName = "",
+            ),
+        )
+    }
+
+    /** Disconnects WebDAV and clears its encrypted password while preserving Google Drive credentials. */
+    fun clearWebDavPasswordAndDisconnect() {
+        val current = load()
+        save(
+            current.copy(
+                webDav = current.webDav.copy(
+                    password = "",
+                    connected = false,
+                ),
             ),
         )
     }

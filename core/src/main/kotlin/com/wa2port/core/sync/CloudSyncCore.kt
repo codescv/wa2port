@@ -40,6 +40,7 @@ object CloudSyncSchema {
     const val LOCKS_FILE_NAME = "locks.json"
     const val LOCKS_REMOTE_PATH = "saves/locks.json"
     const val SYNC_STATE_FILE_NAME = "sync_state.json"
+    const val WEBDAV_SYNC_STATE_FILE_NAME = "sync_state_webdav.json"
     const val CONFLICTS_BACKUP_DIR_NAME = "saves_conflicts"
 
     const val AUTO_SLOT = -1
