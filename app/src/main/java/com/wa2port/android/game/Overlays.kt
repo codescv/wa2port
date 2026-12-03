@@ -288,7 +288,6 @@ fun GameMenu(
     onUpdateSettings: ((Settings) -> Settings) -> Unit = {},
     onQuickLoad: () -> Unit = {},
     onHideWindow: () -> Unit = {},
-    onNotebook: (() -> Unit)? = null,
     onResume: () -> Unit,
     onSave: () -> Unit,
     onLoad: () -> Unit,
@@ -398,7 +397,7 @@ fun GameMenu(
                     )
                 }
             }
-            // Chips: WIDE keeps today's [窗口][字号] / [点词][📒][👁] rows; compact wraps 2 per row.
+            // Chips: WIDE keeps [窗口][字号] / [点词][👁] rows; compact wraps 2 per row.
             val chips: List<@Composable (Modifier) -> Unit> = listOf(
                 { m ->
                     QuickControlChip(
@@ -424,7 +423,6 @@ fun GameMenu(
                         onClick = { onUpdateSettings { it.copy(aiTapToAnalyze = !it.aiTapToAnalyze) } },
                     )
                 },
-                { m -> QuickControlChip(label = strings.menuChipNotebook, active = false, modifier = m, onClick = { onNotebook?.invoke() }) },
                 { m -> QuickControlChip(label = strings.menuChipHideWindow, active = false, modifier = m, onClick = onHideWindow) },
             )
             if (compact) {

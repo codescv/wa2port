@@ -133,7 +133,7 @@ class AiOfflinePackTest {
     }
 
     @Test
-    fun explainUsesOfflinePackWithoutApiKeyAndRecordsNotebook() {
+    fun explainUsesOfflinePackWithoutApiKey() {
         val ai = controller(Settings(ai = AiProviderSettings()))
         assertFalse(ai.isConfigured)
         installPack(ai)
@@ -147,9 +147,6 @@ class AiOfflinePackTest {
         assertEquals(listOf("雪が", "降ってきた"), e.chunks.map { it.surface })
         assertEquals("雪菜", e.speakerJp)
         assertEquals(0, httpCalls.get())
-        waitFor { ai.notebook.sentences().size == 1 }
-        assertEquals(e.id, ai.notebook.sentences().first().explanationId)
-        assertEquals(1001, ai.notebook.sentences().first().scene)
 
         // ↻ without API key: keep the pack breakdown, show a non-destructive notice.
         ai.regenerate()
@@ -160,10 +157,24 @@ class AiOfflinePackTest {
         ai.askFollowUp("为什么用てくる？")
         assertEquals(AiLearningController.PACK_FOLLOW_UP_NOTICE, st.followUpError)
         assertEquals(0, httpCalls.get())
+    }
 
-        // Star works on pack breakdowns.
-        assertTrue(ai.toggleSentenceStar(e.id))
-        assertTrue(ai.isSentenceStarred(e.id))
+    @Test
+    fun legacyLearningRecordFolderIsIgnored() {
+        // Devices upgraded from <= 1.4.20 may still carry `filesDir/notebook/` (incl. corrupt files).
+        val legacy = File(tempDir, "notebook").apply { mkdirs() }
+        File(legacy, "sentences.json").writeText("{not json")
+        File(legacy, "stars.json").writeText("\u0000garbage")
+        val ai = controller(Settings(ai = AiProviderSettings()))
+        installPack(ai)
+        val st = state()
+        ai.breakdown = st
+        ai.explain()
+        waitFor { st.status is AiStatus.Ready }
+        assertTrue(st.isFromOfflinePack)
+        // Never read, rewritten or deleted.
+        assertEquals("{not json", File(legacy, "sentences.json").readText())
+        assertEquals(setOf("sentences.json", "stars.json"), legacy.list()!!.toSet())
     }
 
     @Test

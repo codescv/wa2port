@@ -19,12 +19,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -34,6 +40,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,18 +59,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wa2port.android.AppViewModel
 import com.wa2port.android.Screen
+import com.wa2port.android.sync.TitleSyncFeedback
 import com.wa2port.android.update.UpdateState
+import com.wa2port.core.sync.LatestSaveLabel
+import kotlinx.coroutines.delay
 
 /**
  * Title: 「继续 Continue」 (newest save, when any), start IC/CC, load, galleries, config, asset
- * folder setup, version + 检查更新 (update overlay). The menu is a compact two-column grid so every
+ * folder setup, version + 检查更新 (update overlay), and the one-tap 「同步存档 Sync Saves」 button
+ * (newest save time; [AppViewModel.titleSync]). The menu is a compact two-column grid so every
  * entry fits a ~405 dp-high landscape screen without scrolling. Compact ([LocalCompact], §3.5): a
  * single scrolling Column (hero, then full-width buttons; one button per row below 480 dp).
  */
 @Composable
-fun TitleScreen(vm: AppViewModel, onNotebook: (() -> Unit)? = null) {
+fun TitleScreen(vm: AppViewModel) {
     val ready = vm.assetRoot != null
     var showFeedbackDialog by rememberSaveable { mutableStateOf(false) }
+    // Every return to the title (gameplay, Save / Load, Settings…) re-reads the newest save so the
+    // sync button's time and 「继续」 are never stale.
+    LaunchedEffect(Unit) { vm.refreshContinuable() }
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
@@ -68,7 +93,7 @@ fun TitleScreen(vm: AppViewModel, onNotebook: (() -> Unit)? = null) {
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp),
             ) {
-                TitleHero(vm, ready, onNotebook, compact = true)
+                TitleHero(vm, ready, compact = true)
                 Spacer(Modifier.height(16.dp))
                 TitleButtons(vm, ready, singleColumn = singleColumn, modifier = Modifier.fillMaxWidth())
             }
@@ -78,13 +103,16 @@ fun TitleScreen(vm: AppViewModel, onNotebook: (() -> Unit)? = null) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f).padding(end = 16.dp)) {
-                    TitleHero(vm, ready, onNotebook, compact = false)
+                    TitleHero(vm, ready, compact = false)
                 }
                 TitleButtons(
                     vm, ready, singleColumn = false,
                     modifier = Modifier.width(360.dp).fillMaxHeight().verticalScroll(rememberScrollState()),
                 )
             }
+        }
+        vm.titleSync.feedback?.let { fb ->
+            SyncFeedbackPill(fb, onDismiss = { vm.titleSync.consumeFeedback(fb.id) }, modifier = Modifier.align(Alignment.BottomCenter))
         }
         if (vm.update.dialogOpen) {
             UpdateDialog(
@@ -108,10 +136,10 @@ fun TitleScreen(vm: AppViewModel, onNotebook: (() -> Unit)? = null) {
     }
 }
 
-/** Title, version line, pills (update · 📒 · ⟳ orientation) and the asset path. */
+/** Title, version line, pills (update · 同步存档 · ⟳ orientation) and the asset path. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TitleHero(vm: AppViewModel, ready: Boolean, onNotebook: (() -> Unit)?, compact: Boolean) {
+private fun TitleHero(vm: AppViewModel, ready: Boolean, compact: Boolean) {
     val strings = LocalAppStrings.current
     val isPortrait = LocalIsPortrait.current
     Text(
@@ -130,7 +158,7 @@ private fun TitleHero(vm: AppViewModel, ready: Boolean, onNotebook: (() -> Unit)
                 if (vm.update.state is UpdateState.Idle || vm.update.state is UpdateState.Error) vm.update.checkForUpdates()
             }
         }
-        TitlePill(strings.titleNotebookPill, Modifier.align(Alignment.CenterVertically)) { onNotebook?.invoke() }
+        SyncSavesButton(vm, Modifier.align(Alignment.CenterVertically))
         TitlePill(
             if (isPortrait) strings.titleLandscapePill else strings.titlePortraitPill,
             Modifier.align(Alignment.CenterVertically),
@@ -146,7 +174,100 @@ private fun TitleHero(vm: AppViewModel, ready: Boolean, onNotebook: (() -> Unit)
     )
 }
 
-/** Accent-bordered rounded pill on the title hero (📒 Notebook, ⟳ orientation). */
+/**
+ * 「同步存档 Sync Saves」: cloud-sync icon, label and the newest local save time (auto / quick /
+ * manual — the 「继续」 set) as subtitle; spinner + 「同步中…」 while any sync runs (taps ignored).
+ * Connected: syncs right here. Not connected: opens Settings → Cloud Sync. Texts may wrap (never
+ * clipped) and the FlowRow moves the button to its own row on narrow (360 dp) screens.
+ */
+@Composable
+private fun SyncSavesButton(vm: AppViewModel, modifier: Modifier = Modifier) {
+    val strings = LocalAppStrings.current
+    val syncState by vm.cloudSync.uiState.collectAsState()
+    val busy = vm.titleSync.syncing || syncState.isSyncing || syncState.isResolvingConflict
+    val subtitle = LatestSaveLabel.subtitle(vm.latestContinuable?.timestamp, System.currentTimeMillis(), strings, syncing = busy)
+    val shape = RoundedCornerShape(24.dp)
+    Row(
+        modifier
+            .heightIn(min = 48.dp)
+            .clip(shape)
+            .background(Color(0x66203A60))
+            .border(1.dp, Wa2Colors.Accent, shape)
+            .clickable(enabled = !busy) { vm.titleSync.onTap() }
+            .clearAndSetSemantics {
+                role = Role.Button
+                contentDescription = "${strings.titleSyncSaves}, $subtitle"
+            }
+            .padding(start = 12.dp, end = 16.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) {
+            if (busy) {
+                CircularProgressIndicator(Modifier.size(18.dp), color = Wa2Colors.Accent, strokeWidth = 2.dp)
+            } else {
+                Icon(CloudSyncIcon, contentDescription = null, tint = Wa2Colors.Accent, modifier = Modifier.size(22.dp))
+            }
+        }
+        Column {
+            Text(strings.titleSyncSaves, color = Wa2Colors.Accent, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = Wa2Colors.TextDim, fontSize = 11.sp)
+        }
+    }
+}
+
+/** Non-blocking sync result pill at the bottom of the title; auto-hides (tap to dismiss early). */
+@Composable
+private fun SyncFeedbackPill(fb: TitleSyncFeedback, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
+    LaunchedEffect(fb.id) {
+        delay(if (fb.isError) 5_000L else 3_500L)
+        onDismiss()
+    }
+    val shape = RoundedCornerShape(20.dp)
+    Text(
+        fb.message,
+        color = if (fb.isError) Color(0xFFFFB0A0) else Wa2Colors.Text,
+        fontSize = 13.sp,
+        textAlign = TextAlign.Center,
+        modifier = modifier
+            .screenSafePadding()
+            .padding(horizontal = 24.dp, vertical = 24.dp)
+            .widthIn(max = 520.dp)
+            .clip(shape)
+            .background(Color(0xE6101A30))
+            .border(1.dp, if (fb.isError) Color(0xFFFF8A80) else Wa2Colors.Accent, shape)
+            .clickable(onClick = onDismiss)
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    )
+}
+
+/** Cloud outline with the Material sync arrows inside (one tint; no emoji). */
+private val CloudSyncIcon: ImageVector by lazy {
+    ImageVector.Builder(name = "CloudSync", defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
+        .addGroup(name = "cloud", scaleX = 0.92f, scaleY = 0.92f, pivotX = 12f, pivotY = 12f)
+        .addPath(
+            pathData = addPathNodes(
+                "M19.35,10.04C18.67,6.59 15.64,4 12,4 9.11,4 6.6,5.64 5.35,8.04 2.34,8.36 0,10.91 0,14c0,3.31 2.69,6 6,6h13c2.76,0 5,-2.24 5,-5 0,-2.64 -2.05,-4.78 -4.65,-4.96z",
+            ),
+            stroke = SolidColor(Color.White),
+            strokeLineWidth = 1.7f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+        .clearGroup()
+        .addGroup(name = "arrows", scaleX = 0.4f, scaleY = 0.4f, pivotX = 12f, pivotY = 12f, translationY = 1.6f)
+        .addPath(
+            pathData = addPathNodes(
+                "M12,4V1L8,5l4,4V6c3.31,0 6,2.69 6,6 0,1.01 -0.25,1.97 -0.7,2.8l1.46,1.46C19.54,15.03 20,13.57 20,12c0,-4.42 -3.58,-8 -8,-8zM12,18c-3.31,0 -6,-2.69 -6,-6 0,-1.01 0.25,-1.97 0.7,-2.8L5.24,7.74C4.46,8.97 4,10.43 4,12c0,4.42 3.58,8 8,8v3l4,-4 -4,-4v3z",
+            ),
+            fill = SolidColor(Color.White),
+        )
+        .clearGroup()
+        .build()
+}
+
+/** Accent-bordered rounded pill on the title hero (⟳ orientation). */
 @Composable
 private fun TitlePill(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Box(

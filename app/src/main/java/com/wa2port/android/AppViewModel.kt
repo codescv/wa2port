@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -25,6 +26,7 @@ import com.wa2port.android.data.SettingsStore
 import com.wa2port.android.game.GameSession
 import com.wa2port.android.sync.AndroidKeystoreSyncSecretStore
 import com.wa2port.android.sync.CloudSyncManager
+import com.wa2port.android.sync.TitleSyncController
 import com.wa2port.android.ui.ConfigCategory
 import com.wa2port.android.update.UpdateController
 import com.wa2port.core.archive.Wa2Assets
@@ -111,9 +113,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         },
     )
 
-    /** Newest resumable save (auto / quick / 1..36, never undo) for the title 「继续 Continue」. */
+    /**
+     * Newest resumable save (auto / quick / 1..36, never undo) for the title 「继续 Continue」 and the
+     * 「同步存档 Sync Saves」 button's newest-save time.
+     */
     var latestContinuable by mutableStateOf<SlotMeta?>(null)
         private set
+
+    /** Bumped per re-scan; only the newest re-scan may publish [latestContinuable] (Main thread). */
+    private var continuableGeneration = 0
+
+    /** Pending `auto.json` write from [exitToTitle]; title re-scans wait for it. */
+    private var pendingTitleSave: Job? = null
+
+    /** Title 「同步存档 Sync Saves」: one-tap sync (Google Drive / WebDAV) + post-sync / post-conflict refresh. */
+    val titleSync = TitleSyncController(
+        scope = viewModelScope,
+        isConnected = { cloudSync.uiState.value.isActiveProviderConnected },
+        isExternallyBusy = { cloudSync.uiState.value.let { it.isSyncing || it.isResolvingConflict } },
+        sync = { cloudSync.syncNow() },
+        refreshLocalSaves = { reloadLocalSaves() },
+        openCloudSyncSettings = { hint ->
+            Toast.makeText(ctx, hint, Toast.LENGTH_SHORT).show()
+            openConfig(ConfigCategory.CLOUD_SYNC)
+        },
+        resolveOne = { conflict, choice -> cloudSync.resolveConflict(conflict, choice) },
+        resolveAll = { choice -> cloudSync.resolveAllConflicts(choice) },
+    )
 
     init {
         rescanAssets()
@@ -123,6 +149,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Called from `MainActivity.onResume()` to cancel abandoned browser sign-ins and trigger foreground sync. */
     fun onHostResume() {
+        refreshContinuable()
         cloudSync.onHostResume()
         cloudSync.triggerAutoSync(reason = "resume", debounce = true)
     }
@@ -155,12 +182,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { eng.system.loadJson(merged) }
     }
 
-    /** Re-reads [latestContinuable], after [after] (e.g. a pending autosave write) has finished. */
+    /**
+     * Re-reads [latestContinuable] after [after] (e.g. a pending autosave write) — and any pending
+     * title autosave — has finished. Called on every return to the title screen.
+     */
     fun refreshContinuable(after: Job? = null) {
         viewModelScope.launch {
             after?.join()
-            latestContinuable = runCatching { saves.latestContinuable() }.getOrNull()
+            reloadLocalSaves(bumpRevision = false)
         }
+    }
+
+    /**
+     * Suspending re-scan of the local saves: publishes [latestContinuable] (unless a newer re-scan
+     * started meanwhile) and, with [bumpRevision], refreshes open save grids via [savesRevision].
+     */
+    suspend fun reloadLocalSaves(bumpRevision: Boolean = true) {
+        pendingTitleSave?.takeIf { it.isActive }?.join()
+        val generation = ++continuableGeneration
+        val latest = runCatching { saves.latestContinuable() }.getOrNull()
+        if (generation == continuableGeneration) latestContinuable = latest
+        if (bumpRevision) savesRevision++
     }
 
     /** Title 「继续」: loads the newest save. */
@@ -389,6 +431,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun exitToTitle(autoSave: Boolean = false) {
         ai.close(session)
         val saveJob = if (autoSave) session?.autoSave(captureThumb = true) else null
+        if (saveJob != null) pendingTitleSave = saveJob
         val wasReplay = session?.inReplayMode == true
         session?.dispose()
         session = null

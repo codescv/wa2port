@@ -239,18 +239,7 @@ fun AiSettingsSection(
             focus.clearFocus()
             ai.openSample(session)
         }
-        val nbRev = ai.notebookRevision
-        val nbSentenceCount = remember(nbRev) { ai.notebook.sentences().size }
-        val nbStarCount = remember(nbRev) {
-            val s = ai.notebook.stars()
-            s.vocab.size + s.grammar.size + s.sentences.size
-        }
-        MenuButton(strings.aiNotebookBtn, subtitle = strings.aiNotebookSub(nbSentenceCount, nbStarCount)) {
-            focus.clearFocus()
-            ai.openNotebook(session)
-        }
     }
-    // 📒 NotebookOverlay is rendered in-layout by MainActivity / GameScreen (no window Dialog here).
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },

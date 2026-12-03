@@ -20,7 +20,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -28,7 +27,6 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import com.wa2port.android.ai.NotebookOverlay
 import com.wa2port.android.data.OrientationMode
 import com.wa2port.android.game.AiBreakdownOverlay
 import com.wa2port.android.game.GameScreen
@@ -53,7 +51,6 @@ import com.wa2port.android.ui.Wa2Theme
 import com.wa2port.android.ui.rememberScreenInsets
 import com.wa2port.core.i18n.Wa2I18n
 import com.wa2port.core.i18n.Wa2Strings
-import kotlinx.coroutines.launch
 import java.util.Locale
 
 /** Single activity: portrait by default (landscape / auto via [OrientationMode]), immersive full-screen, Compose UI. */
@@ -135,10 +132,9 @@ fun Wa2App(vm: AppViewModel) {
 @Composable
 private fun Wa2Routes(vm: AppViewModel) {
     val syncState by vm.cloudSync.uiState.collectAsState()
-    val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxSize()) {
         when (vm.screen) {
-            Screen.Title -> TitleScreen(vm, onNotebook = { vm.ai.openNotebook(null) })
+            Screen.Title -> TitleScreen(vm)
             Screen.Game -> {
                 val s = vm.session
                 if (s != null) GameScreen(vm, s) else LaunchedEffect(Unit) { vm.exitToTitle() }
@@ -176,27 +172,18 @@ private fun Wa2Routes(vm: AppViewModel) {
                     onReplayVoice = null,
                     onOpenSettings = {
                         vm.ai.close(null)
-                        vm.ai.closeNotebook(null)
                         vm.openConfig(ConfigCategory.AI)
                     },
                     onClose = { vm.ai.close(null) },
                 )
             }
         }
-        if (vm.screen != Screen.Game && vm.ai.notebookOpen && vm.ai.breakdown == null) {
-            NotebookOverlay(
-                ai = vm.ai,
-                onReplayVoice = null,
-                onClose = { vm.ai.closeNotebook(null) },
-            )
-        }
-        // The AI sheet (here or in ConfigScreen) handles Back itself while the notebook is closed: it
-        // slides down like a pull-dismiss, so this handler stays disabled then (deterministic order).
-        val aiSheetOwnsBack = vm.ai.breakdown != null && !vm.ai.notebookOpen
-        if (vm.screen != Screen.Game && (vm.ai.notebookOpen || vm.ai.breakdown != null || vm.screen != Screen.Title)) {
+        // The AI sheet (here or in ConfigScreen) handles Back itself: it slides down like a
+        // pull-dismiss, so this handler stays disabled then (deterministic order).
+        val aiSheetOwnsBack = vm.ai.breakdown != null
+        if (vm.screen != Screen.Game && (vm.ai.breakdown != null || vm.screen != Screen.Title)) {
             BackHandler(enabled = !aiSheetOwnsBack) {
                 when {
-                    vm.ai.notebookOpen -> vm.ai.closeNotebook(null)
                     vm.ai.breakdown != null -> vm.ai.close(null)
                     vm.screen != Screen.Title -> vm.back()
                 }
@@ -208,12 +195,9 @@ private fun Wa2Routes(vm: AppViewModel) {
                 conflicts = syncState.pendingConflicts,
                 isResolving = syncState.isResolvingConflict,
                 error = syncState.lastError,
-                onChoose = { conflict, choice ->
-                    scope.launch { vm.cloudSync.resolveConflict(conflict, choice) }
-                },
-                onChooseAll = { choice ->
-                    scope.launch { vm.cloudSync.resolveAllConflicts(choice) }
-                },
+                // Routed through titleSync so the title's newest-save time / 「继续」 refresh afterwards.
+                onChoose = { conflict, choice -> vm.titleSync.resolveConflict(conflict, choice) },
+                onChooseAll = { choice -> vm.titleSync.resolveAllConflicts(choice) },
                 onDismiss = { vm.cloudSync.dismissConflicts() },
             )
         }

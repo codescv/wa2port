@@ -71,9 +71,18 @@ interface Wa2Strings {
 
     // ---- TitleScreen
     fun titleSubtitle(version: String): String
-    val titleNotebookPill: String
     val titleLandscapePill: String
     val titlePortraitPill: String
+    /** Title hero: one-tap cloud save sync button (replaces the retired learning-record entry). */
+    val titleSyncSaves: String
+    /** Sync button subtitle: newest local save time (already formatted, e.g. `12-03 17:20`). */
+    fun titleSyncLatest(time: String): String
+    val titleSyncNoSaves: String
+    val titleSyncSyncing: String
+    /** Hint shown when the sync button is tapped before any provider is connected. */
+    val titleSyncNeedSetup: String
+    fun titleSyncDone(summary: String): String
+    fun titleSyncFailed(error: String): String
     fun titleAssetsReady(path: String): String
     val titleAssetsMissing: String
     val titleContinue: String
@@ -258,7 +267,6 @@ interface Wa2Strings {
     fun menuChipFont(percent: Int): String
     val menuChipTapOn: String
     val menuChipTapOff: String
-    val menuChipNotebook: String
     val menuChipHideWindow: String
     val menuSave: String
     val menuLoad: String
@@ -279,7 +287,7 @@ interface Wa2Strings {
     fun vmLoadFailed(detail: String): String
     fun vmEngineError(detail: String): String
 
-    // ---- AI Settings / Breakdown / Notebook / Offline Pack
+    // ---- AI Settings / Breakdown / Offline Pack
     val aiSectionTitle: String
     val aiProviderLabel: String
     val aiCustomBaseUrlLabel: String
@@ -325,8 +333,6 @@ interface Wa2Strings {
     val aiClearCacheBtn: String
     fun aiCacheStats(entries: Int, kb: Long): String
     val aiPreviewBtn: String
-    val aiNotebookBtn: String
-    fun aiNotebookSub(sentences: Int, stars: Int): String
     val aiClearCacheConfirm: String
     val aiSecretHide: String
     val aiSaJsonLabel: String
@@ -338,7 +344,6 @@ interface Wa2Strings {
     val aiPrevLine: String
     val aiNextLine: String
     val aiVoiceBtn: String
-    val aiNotebookChip: String
     val aiRegenerateBtn: String
     val aiSampleBtn: String
     fun aiAnalyzing(persona: String): String
@@ -382,7 +387,6 @@ interface Wa2Strings {
 
     val aiNoJapaneseText: String
     val aiSampleSceneHint: String
-    val aiNotebookSceneHint: String
     val aiPackRegenerateNotice: String
     val aiPackFollowUpNotice: String
     val aiFollowUpNeedConfig: String
@@ -395,32 +399,6 @@ interface Wa2Strings {
     val aiOfflineTranslationFallback: String
     fun registerLabel(tag: RegisterTag): String
     fun posLabel(pos: String): String
-
-    fun notebookTitleCompact(sentences: Int, stars: Int): String
-    fun notebookTitleWide(sentences: Int, stars: Int): String
-    val notebookExportAnki: String
-    val notebookExportAnkiShort: String
-    fun notebookExportedNotice(rows: Int): String
-    val notebookExportSubject: String
-    val notebookExportChooser: String
-    val notebookTabVocab: String
-    val notebookTabGrammar: String
-    val notebookTabSentences: String
-    val notebookTabQa: String
-    val notebookFilterStarred: String
-    val notebookSearchPlaceholder: String
-    val notebookEmptyVocab: String
-    val notebookEmptyGrammar: String
-    val notebookEmptySentences: String
-    val notebookEmptyQa: String
-    fun notebookSentenceStats(vocab: Int, grammar: Int): String
-    val notebookTapToOpen: String
-    val notebookQaQPrefix: String
-    val notebookQaAPrefix: String
-    fun notebookSourceSentencePrefix(s: String): String
-    val notebookStarred: String
-    val notebookStar: String
-    val notebookGrammarTag: String
 
     val packSettingsTitle: String
     val packInstalled: String

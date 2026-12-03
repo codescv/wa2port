@@ -109,7 +109,7 @@ class Wa2I18nTest {
 
     @Test
     fun zhAndJaBundlesContainNoBilingualChromeArtifacts() {
-        val chromeWords = "Cancel|Retry|Close|Back|Settings|Config|Load|Save|Delete|Download|Update|Confirm|Feedback|Title|Language|Display|Reset|Clear|Copy|Sign in|Sign out|Account|Gallery|Replay|Notebook|Offline|Online|Support|About|Check|Enable|Disable|Yes|No|OK"
+        val chromeWords = "Cancel|Retry|Close|Back|Settings|Config|Load|Save|Delete|Download|Update|Confirm|Feedback|Title|Language|Display|Reset|Clear|Copy|Sign in|Sign out|Account|Gallery|Replay|Offline|Online|Support|About|Check|Enable|Disable|Yes|No|OK"
         val bilingualPairs = listOf(
             Regex("[\\u4E00-\\u9FFF\\u3040-\\u30FF].*\\b($chromeWords)\\b"),
             Regex("\\b($chromeWords)\\b.*[\\u4E00-\\u9FFF\\u3040-\\u30FF]"),

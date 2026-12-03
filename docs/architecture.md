@@ -58,7 +58,7 @@ flowchart TB
 | `com.wa2port.core.script` | `Value`, `FunctionTable`, `LscrProgram`, `LscrVm`, `ScenarioStore` | 逆向自 `WA2_chs.exe` 的 LSCR 脚本引擎：解析 `function.fnc`（含参数签名与默认值）；解析 `.bnr` 字节码并预扫描 `if/elif/else` 块尾与 `for` 步进入口；执行后缀表达式（RPN）与控制流；对齐加载 `script.pak`（日文）与 `ck-gal.pak`（中文）同序号双语词条及 `Global.vrb` / `GFLAG.dat`。 |
 | `com.wa2port.core.engine` | `Wa2Engine`, `Stage`, `StageState`, `EngineEvent`, `SaveData`, `HeadlessRunner` | 游戏主状态机：实现 ~150 个引擎内置函数（`LscrVm.Host`），维护不可变舞台快照 `StageState` 与一次性事件队列 `EngineEvent`，管理计时器（Wait / Transition / Tint / Shake / Choice / Movie / Message）、存读档序列化、全局标志与既读位图 `ReadTracker`。 |
 | `com.wa2port.core.gallery` | `CgGallery`, `BgmGallery`, `SceneReplayGallery` | 鉴赏与回想目录索引器：<br>• `CgGallery`：加载 `WA2.exe` `.data 0x4c01b0` 卡片表（`cg_cards.tsv`，149 张卡片 / 272 个变体），结合 `SystemData.cgFlags` 判定解锁状态；<br>• `BgmGallery`：63 首音乐鉴赏目录（`.data 0x4c1dd0`），处理 `gflags[100 + bgmId]` 解锁、#25 `BGM_021/035` 切换与 #31 完整版主题曲联动解锁，解析 `_A`+`_B` 无缝循环事件；<br>• `SceneReplayGallery`：24 幕场景回想目录（`.data 0x4c1bf0`），提供中日双语标题、女主分类、`tv%06d.tga` 预裁切缩略图解析与 `gflags[80 / 300..322]` 解锁判定。 |
-| `com.wa2port.core.ai` | `GeminiAiClient`, `ExplainJsonCodec`, `SpanAlign`, `RubyBuilder`, `ExplainCache`, `NotebookStore`, `OfflineAiPack`, `AiPackDownloader`, `AiPackCorpus`, `AiPackTool` | Kotori 式逐句 AI 精讲（请求、解析、对齐、注音、缓存、学习记录）；**全剧本离线 AI 解读包（Method 3A）**：`.wa2ai` 随机访问归档、GitHub Release `ai-pack-v1` 一键下载、语料抽取 / 批校验 / 编译 CLI（见 §7）。 |
+| `com.wa2port.core.ai` | `GeminiAiClient`, `ExplainJsonCodec`, `SpanAlign`, `RubyBuilder`, `ExplainCache`, `OfflineAiPack`, `AiPackDownloader`, `AiPackCorpus`, `AiPackTool` | Kotori 式逐句 AI 精讲（请求、解析、对齐、注音、缓存）；**全剧本离线 AI 解读包（Method 3A）**：`.wa2ai` 随机访问归档、GitHub Release `ai-pack-v1` 一键下载、语料抽取 / 批校验 / 编译 CLI（见 §7）。 |
 
 ### 1.2 `:app` 包职责
 
@@ -71,7 +71,7 @@ flowchart TB
 | `com.wa2port.android.render` | `StageView`, `StageComposer`, `AssetImageCache`, `GlyphAtlasText`, `MoviePlayer` | 1280×720 16:9 舞台渲染器：150 MB 预乘 `ARGB_8888` Bitmap LRU 缓存与异步 `.AMP` 调色缓存；后台合成 `bg → sprites → layers → cg` 单张帧位图；执行 `CUT`/`FADE`/`MASK`（`ColorMatrixColorFilter` 软阈值斜率 + `PorterDuff.Mode.DST_IN`）转场、实时 `FB`/`F` `ColorMatrixColorFilter` 亮度偏移、屏幕震动与 160 片程序化降雪；基于 `本体80.tga` + `袋影80.tga` 的双通道字库图集排版与绘制。 |
 | `com.wa2port.android.audio` | `AudioEngine` | 独立 `HandlerThread("wa2-audio")` 音频引擎：通过文件描述符偏移（`fd, offset, length`）直接从 `LAC\0` 归档播放 Ogg Vorbis；利用 `setNextMediaPlayer` 实现 `_A → _B` 无缝循环 BGM；20 ms 步进音量淡入淡出；支持 4 通道循环环境音效（SE 0..3）、并发短音效池与单通道角色语音（`VI`/`VV`/`VX`）。 |
 | `com.wa2port.android.movie` & `src/main/cpp` | `AsfMoviePlayer`, `NativeMovieDecoder`, `wa2movie.c` | 基于 JNI 与定制编译 LGPL FFmpeg 7.0.2（`libwa2movie.so`）的 `.asf`（WMV3 + WMAv2）软解播放器，通过 `SurfaceView` + `AudioTrack` 同步输出音画。 |
-| `com.wa2port.android.ai` | `AiLearningController`, `AiPackController`, `OfflinePackCards`, `NotebookScreen` | AI 精讲控制器（离线优先：缓存 → 离线包 → 在线模型；学习记录、追问、跳过离线包已覆盖行的预取）；📦 离线包下载 / 断点续传 / 取消 / 检查更新 / 删除与零重启热插拔；设置页与 AI 面板内的一键下载卡片。 |
+| `com.wa2port.android.ai` | `AiLearningController`, `AiPackController`, `OfflinePackCards` | AI 精讲控制器（离线优先：缓存 → 离线包 → 在线模型；追问、跳过离线包已覆盖行的预取）；📦 离线包下载 / 断点续传 / 取消 / 检查更新 / 删除与零重启热插拔；设置页与 AI 面板内的一键下载卡片。 |
 
 ---
 
@@ -292,7 +292,7 @@ flowchart LR
 
 ### 7.4 查找顺序（`AiLearningController.explain`）
 1. 缓存开启时先查 `ExplainCache`（用户手动 ↻ 的在线结果优先）；
-2. 离线包 `lookup(cursorRef.scene, cursorRef.token, req)`（在 IO 线程）；命中即写入学习记录并加载已保存的追问线程；
+2. 离线包 `lookup(cursorRef.scene, cursorRef.token, req)`（在 IO 线程）；命中即加载已保存的追问线程；
 3. 已配置 AI 时请求在线模型；
 4. 否则 `NOT_CONFIGURED`，AI 面板内显示「📦 离线 AI 解读包一键下载」卡片，安装完成后自动重新解析当前句。
 

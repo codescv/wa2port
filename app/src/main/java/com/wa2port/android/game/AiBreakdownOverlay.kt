@@ -91,9 +91,7 @@ import com.wa2port.android.ai.AiBreakdownState
 import com.wa2port.android.ai.AiLearningController
 import com.wa2port.android.ai.AiPackState
 import com.wa2port.android.ai.AiStatus
-import com.wa2port.android.ai.NotebookOverlay
 import com.wa2port.android.ai.OfflinePackOfferCard
-import com.wa2port.android.ai.StarButton
 import com.wa2port.android.ui.CloseButton
 import com.wa2port.android.ui.DragHandle
 import com.wa2port.android.ui.LocalAppStrings
@@ -180,7 +178,7 @@ private fun personaDisplayName(persona: AiPersonaSettings, s: Wa2Strings): Strin
  * read in the draw phase from the layer's own size, so the first frame already starts off-screen.
  * The entrance is keyed to the mount only: ◀ / ▶ / ↻ (a new [state] in the same slot) and live
  * rotation never replay it, and `下一句 ▶` re-opening on the next script line appears in place
- * ([AiBreakdownState.slideIn]). ✕ and Back (when [backEnabled] and the notebook is closed) slide the
+ * ([AiBreakdownState.slideIn]). ✕ and Back (when [backEnabled]) slide the
  * sheet down like a finger pull-dismiss (200 ms) before [onClose] — exactly once; [onOpenSettings]
  * still jumps immediately.
  */
@@ -216,9 +214,8 @@ fun AiBreakdownOverlay(
     val entrance = rememberSheetEntrance(pull, slideIn = state.slideIn)
     // ✕ / Back slide the sheet down like a finger pull (onClose once, after the 200 ms slide-out).
     val dismiss: () -> Unit = { pull.dismiss() }
-    // The in-sheet notebook owns Back while open (the host closes it); hosts skip their own
-    // breakdown branch while this handler is enabled.
-    BackHandler(enabled = backEnabled && !ai.notebookOpen, onBack = dismiss)
+    // Hosts skip their own breakdown branch while this handler is enabled.
+    BackHandler(enabled = backEnabled, onBack = dismiss)
     // ◀ / ▶ / ↻ (a new sentence state) always starts at rest. Pull state only: the entrance is separate.
     LaunchedEffect(state) { pull.reset() }
     // Live rotation shrinking the sheet below the current offset: back to rest.
@@ -294,23 +291,14 @@ fun AiBreakdownOverlay(
                 }
             }
         }
-        if (ai.notebookOpen) {
-            NotebookOverlay(
-                ai = ai,
-                onReplayVoice = { v ->
-                    if (!ai.replayVoice(v) && state.voice == v) onReplayVoice?.invoke()
-                },
-                onClose = { ai.closeNotebook() },
-            )
-        }
     }
 }
 
 // ------------------------------------------------------------------------------------- header
 
 /**
- * Wide: one row `[title | ◀ ▶ personas ↻ 📒 (scroll) | ✕]`. Compact: two rows —
- * `[title (ellipsis) | 📒 | ✕]` over a full-width scrolling `[◀ 上一句 | 下一句 ▶ | personas… | ↻]`
+ * Wide: one row `[title | ◀ ▶ personas ↻ (scroll) | ✕]`. Compact: two rows —
+ * `[title (ellipsis) | ✕]` over a full-width scrolling `[◀ 上一句 | 下一句 ▶ | personas… | ↻]`
  * (◀ / ▶ dropped when [showNav] is false: the compact-portrait bottom bar carries them).
  */
 @Composable
@@ -332,7 +320,6 @@ private fun HeaderRow(
                     titleText, color = Wa2Colors.Text, fontSize = 18.sp, fontWeight = FontWeight.Medium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
                 )
-                Chip(strings.aiNotebookChip) { ai.openNotebook() }
                 CloseButton(onClose)
             }
             Row(
@@ -371,7 +358,6 @@ private fun HeaderRow(
             Spacer(Modifier.width(6.dp))
             val loading = state.status is AiStatus.Loading
             Chip(if (state.isSample) strings.aiSampleBtn else strings.aiRegenerateBtn, enabled = !loading) { ai.regenerate() }
-            Chip(strings.aiNotebookChip) { ai.openNotebook() }
         }
         CloseButton(onClose)
     }
@@ -435,12 +421,6 @@ private fun SentenceHeader(state: AiBreakdownState, ai: AiLearningController, on
                 Chip(strings.aiVoiceBtn) {
                     if (onReplayVoice != null) onReplayVoice() else ai.replayVoice(state.voice)
                 }
-            }
-            if (expl != null && expl.model != OfflineExplainer.MODEL) {
-                StarButton(
-                    starred = ai.isSentenceStarred(expl.id),
-                    onClick = { ai.toggleSentenceStar(expl.id) },
-                )
             }
         }
         // Ruby-bearing tokens stay grouped (reading centred over the base); every other character is
@@ -848,17 +828,13 @@ private fun FullDetailList(
             item(key = "chunks-title") { SectionHeader(strings.aiChunkBreakdownHeader) }
             val active = state.activeChunk
             expl.chunks.forEachIndexed { i, c ->
-                item(key = "chunk-${c.id}") { ChunkCard(i, c, expl, active?.id == c.id, ai) { ai.selectChunk(c) } }
+                item(key = "chunk-${c.id}") { ChunkCard(i, c, expl, active?.id == c.id) { ai.selectChunk(c) } }
             }
             if (expl.vocab.isNotEmpty()) {
                 item(key = "vocab-title") { SectionHeader(strings.aiVocabHeader(expl.vocab.size)) }
                 expl.vocab.forEach { v ->
                     item(key = "vocab-${v.id}") {
-                        VocabCard(
-                            v = v,
-                            starred = ai.isVocabStarred(v),
-                            onToggleStar = { ai.toggleVocabStar(v, expl) },
-                        ) {
+                        VocabCard(v = v) {
                             val target = SpanAlign.findChunkAtChar(expl.chunks, v.span.start)
                                 ?: expl.chunks.firstOrNull { v.id in it.vocabIds }
                             target?.let { ai.selectChunk(it) }
@@ -870,12 +846,7 @@ private fun FullDetailList(
                 item(key = "grammar-title") { SectionHeader(strings.aiGrammarHeader(expl.grammar.size)) }
                 expl.grammar.forEach { g ->
                     item(key = "grammar-${g.id}") {
-                        GrammarCard(
-                            g = g,
-                            expl = expl,
-                            starred = ai.isGrammarStarred(g),
-                            onToggleStar = { ai.toggleGrammarStar(g, expl) },
-                        )
+                        GrammarCard(g = g, expl = expl)
                     }
                 }
             }
@@ -957,7 +928,7 @@ private fun SectionHeader(text: String) {
 /** One semantic chunk: 📘 textbook form, 🔥 spoken evolution + formality bar, meaning, nuance; vocab & grammar when active. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChunkCard(index: Int, c: SemanticChunk, expl: SentenceExplanation, active: Boolean, ai: AiLearningController, onClick: () -> Unit) {
+private fun ChunkCard(index: Int, c: SemanticChunk, expl: SentenceExplanation, active: Boolean, onClick: () -> Unit) {
     val strings = LocalAppStrings.current
     val shape = RoundedCornerShape(12.dp)
     val chunkRuby = if (c.alignment == SpanAlignment.UNALIGNED) emptyList() else RubyBuilder.sliceRuby(expl.ruby, c.span)
@@ -991,22 +962,14 @@ private fun ChunkCard(index: Int, c: SemanticChunk, expl: SentenceExplanation, a
             if (vocab.isNotEmpty()) {
                 Label(strings.aiVocabLabel)
                 vocab.forEach { v ->
-                    VocabRow(
-                        v = v,
-                        starred = ai.isVocabStarred(v),
-                        onToggleStar = { ai.toggleVocabStar(v, expl) },
-                    )
+                    VocabRow(v = v)
                 }
             }
             val grammar = SpanAlign.grammarForChunk(c, expl.grammar)
             if (grammar.isNotEmpty()) {
                 Label(strings.aiGrammarLabel)
                 grammar.forEach { g ->
-                    GrammarRow(
-                        g = g,
-                        starred = ai.isGrammarStarred(g),
-                        onToggleStar = { ai.toggleGrammarStar(g, expl) },
-                    )
+                    GrammarRow(g = g)
                 }
             }
         }
@@ -1116,7 +1079,7 @@ private fun FormalityBar(level: Int) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun VocabRow(v: VocabEntry, starred: Boolean = false, onToggleStar: (() -> Unit)? = null) {
+private fun VocabRow(v: VocabEntry) {
     val strings = LocalAppStrings.current
     Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1126,7 +1089,7 @@ private fun VocabRow(v: VocabEntry, starred: Boolean = false, onToggleStar: (() 
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 // Lemma and 【reading】 stay together when they fit; a long reading wraps below the
-                // lemma as a unit instead of breaking mid-word or crushing the badges / ☆ 收藏.
+                // lemma as a unit instead of breaking mid-word or crushing the badges.
                 LemmaHead(v.lemma, v.lemmaReading, 15.sp, Modifier.align(Alignment.CenterVertically))
                 Tag(partOfSpeechLabel(v.partOfSpeech, strings), modifier = Modifier.align(Alignment.CenterVertically))
                 v.jlpt?.let { Tag(it, TEXTBOOK, modifier = Modifier.align(Alignment.CenterVertically)) }
@@ -1134,9 +1097,6 @@ private fun VocabRow(v: VocabEntry, starred: Boolean = false, onToggleStar: (() 
                 if (v.surface != v.lemma) {
                     Text("（${v.surface}）", color = Wa2Colors.TextDim, fontSize = 12.sp, style = JP_TEXT_STYLE, modifier = Modifier.align(Alignment.CenterVertically))
                 }
-            }
-            if (onToggleStar != null) {
-                StarButton(starred = starred, onClick = onToggleStar)
             }
         }
         Text(v.meaning, color = Wa2Colors.Text, fontSize = 13.sp)
@@ -1159,22 +1119,22 @@ private fun LemmaHead(lemma: String, reading: String, size: TextUnit, modifier: 
 }
 
 @Composable
-private fun VocabCard(v: VocabEntry, starred: Boolean = false, onToggleStar: (() -> Unit)? = null, onClick: (() -> Unit)? = null) {
+private fun VocabCard(v: VocabEntry, onClick: (() -> Unit)? = null) {
     val shape = RoundedCornerShape(10.dp)
     Box(
         Modifier.fillMaxWidth().clip(shape).background(CARD)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 12.dp, vertical = 8.dp),
-    ) { VocabRow(v, starred = starred, onToggleStar = onToggleStar) }
+    ) { VocabRow(v) }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GrammarRow(g: GrammarPoint, starred: Boolean = false, onToggleStar: (() -> Unit)? = null) {
+private fun GrammarRow(g: GrammarPoint) {
     Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             // A long pattern wraps inside the weighted area; the JLPT badge flows after it (never
-            // squeezed to nothing) and ☆ 收藏 keeps its size.
+            // squeezed to nothing).
             FlowRow(
                 Modifier.weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1186,19 +1146,16 @@ private fun GrammarRow(g: GrammarPoint, starred: Boolean = false, onToggleStar: 
                 )
                 g.jlpt?.let { Tag(it, TEXTBOOK, modifier = Modifier.align(Alignment.CenterVertically)) }
             }
-            if (onToggleStar != null) {
-                StarButton(starred = starred, onClick = onToggleStar)
-            }
         }
         Text(g.explanation, color = Wa2Colors.Text, fontSize = 13.sp)
     }
 }
 
 @Composable
-private fun GrammarCard(g: GrammarPoint, expl: SentenceExplanation, starred: Boolean = false, onToggleStar: (() -> Unit)? = null) {
+private fun GrammarCard(g: GrammarPoint, expl: SentenceExplanation) {
     val strings = LocalAppStrings.current
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(CARD).padding(horizontal = 12.dp, vertical = 8.dp)) {
-        GrammarRow(g, starred = starred, onToggleStar = onToggleStar)
+        GrammarRow(g)
         val surfaces = g.chunkIds.mapNotNull { id -> expl.chunks.firstOrNull { it.id == id }?.surface }
         if (surfaces.isNotEmpty()) Text(strings.aiGrammarSeenPrefix(surfaces.joinToString("、") { "「$it」" }), color = Wa2Colors.TextDim, fontSize = 12.sp, style = JP_TEXT_STYLE)
     }

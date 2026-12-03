@@ -24,18 +24,12 @@ import com.wa2port.core.ai.ExplainCache
 import com.wa2port.core.ai.ExplainRequest
 import com.wa2port.core.ai.FollowUpMessage
 import com.wa2port.core.ai.GeminiAiClient
-import com.wa2port.core.ai.GrammarPoint
 import com.wa2port.core.ai.JpSentence
-import com.wa2port.core.ai.NotebookSentenceEntry
-import com.wa2port.core.ai.NotebookStore
 import com.wa2port.core.ai.OfflineAiPack
 import com.wa2port.core.ai.OfflineExplainer
 import com.wa2port.core.ai.SemanticChunk
 import com.wa2port.core.ai.SentenceExplanation
 import com.wa2port.core.ai.SpanAlign
-import com.wa2port.core.ai.StarredGrammar
-import com.wa2port.core.ai.StarredVocab
-import com.wa2port.core.ai.VocabEntry
 import com.wa2port.core.ai.formatContextLine
 import com.wa2port.core.engine.DialogueLine
 import com.wa2port.core.engine.LineRef
@@ -86,7 +80,6 @@ class AiBreakdownState(
     val voice: VoiceRef?,
     val returnTo: Overlay,
     val isSample: Boolean = false,
-    val returnToNotebook: Boolean = false,
     /**
      * Whether a freshly mounted AI sheet slides up from the bottom (`rememberSheetEntrance`). False
      * for `下一句 ▶` re-opening on the next script line ([AiLearningController.openNext] closes the
@@ -168,10 +161,6 @@ class AiLearningController(
     packEndpoint: () -> AiPackEndpointConfig = { AiPackEndpointConfig() },
 ) {
     val cache = ExplainCache(cacheDir)
-    /** Independent learner notebook in `filesDir/notebook/` (never wiped by [clearCache]). */
-    val notebook = NotebookStore(
-        if (cacheDir.name == "ai_cache" && cacheDir.parentFile != null) File(cacheDir.parentFile, "notebook") else File(cacheDir, "notebook"),
-    )
 
     /**
      * Installed full-game offline AI pack (null = none). Swapped atomically by [packs] on
@@ -209,18 +198,6 @@ class AiLearningController(
 
     var breakdown by mutableStateOf<AiBreakdownState?>(null)
         internal set
-    /** True while the full-screen `📒 学习记录 Notebook` overlay is open. */
-    var notebookOpen by mutableStateOf(false)
-    /** Bumped on every notebook / star mutation so Compose observers re-read [notebook]. */
-    var notebookRevision by mutableIntStateOf(0)
-        private set
-
-    init {
-        scope.launch {
-            withContext(io) { runCatching { notebook.importFromCacheIfEmpty(cacheDir) } }
-            notebookRevision++
-        }
-    }
     val persona: AiPersonaSettings
         get() = settings().let { AiPersonaSettings.resolve(it.aiPersonaId, it.aiCustomPersonaName, it.aiCustomPersonaSoul) }
 
@@ -376,58 +353,7 @@ class AiLearningController(
         cancelRequests()
         val st = breakdown
         breakdown = null
-        if (st?.returnToNotebook == true) {
-            notebookOpen = true
-            return
-        }
         if (session != null && session.overlay == Overlay.AI) session.overlay = st?.returnTo?.takeIf { it != Overlay.AI } ?: Overlay.NONE
-    }
-
-    // ------------------------------------------------------------------------------- notebook & stars (#9)
-
-    /** Opens the full-screen `📒 学习记录 Notebook` overlay. */
-    fun openNotebook(session: GameSession? = activeSession) {
-        if (session != null) activeSession = session
-        notebookRevision++
-        notebookOpen = true
-    }
-
-    /** Closes the `📒 学习记录 Notebook` overlay. */
-    fun closeNotebook(session: GameSession? = activeSession) {
-        notebookOpen = false
-        val s = session ?: activeSession
-        if (s != null && breakdown == null && s.overlay == Overlay.AI) {
-            s.overlay = Overlay.NONE
-        }
-    }
-
-    /**
-     * Opens a previously recorded sentence from [notebook] directly into the AI breakdown sheet
-     * using its persisted [SentenceExplanation] and Q&A thread (no network needed).
-     */
-    fun openFromNotebook(entry: NotebookSentenceEntry, session: GameSession? = activeSession): Boolean {
-        val expl = notebook.loadExplanation(entry.explanationId) ?: cache.get(entry.explanationId) ?: return false
-        val s = session ?: activeSession
-        val back = breakdown?.returnTo ?: s?.overlay?.takeIf { it != Overlay.AI } ?: Overlay.NONE
-        cancelRequests()
-        val st = AiBreakdownState(
-            line = null,
-            sentence = JpSentence.ofText(expl.sentence),
-            speakerJp = expl.speakerJp ?: entry.speakerJp,
-            speakerCn = expl.speakerCn ?: entry.speakerCn,
-            officialCn = expl.officialCnTranslation ?: entry.officialCn,
-            contextBefore = emptyList(),
-            sceneHint = if (entry.scene > 0) "WHITE ALBUM 2 · ${sceneLabel(entry.scene.toString())}" else Wa2I18n.s.aiNotebookSceneHint,
-            voice = entry.voiceRef,
-            returnTo = back,
-            returnToNotebook = true,
-        )
-        st.status = AiStatus.Ready(expl)
-        st.thread = notebook.loadThread(entry.explanationId).ifEmpty { runCatching { cache.thread(entry.explanationId) }.getOrDefault(emptyList()) }
-        notebookOpen = false
-        breakdown = st
-        if (s != null && back == Overlay.NONE) s.overlay = Overlay.AI
-        return true
     }
 
     /** Replays [voiceRef] through the active [GameSession]'s audio player when available. */
@@ -436,70 +362,6 @@ class AiLearningController(
         val s = session ?: activeSession ?: return false
         s.audio.replayVoice(v)
         return true
-    }
-
-    private fun ensureRecordedForStar(st: AiBreakdownState?, expl: SentenceExplanation?) {
-        if (expl == null || expl.model == OfflineExplainer.MODEL) return
-        if (notebook.sentences().none { it.explanationId == expl.id }) {
-            runCatching { notebook.recordSentence(st?.cursorRef, expl, now()) }
-        }
-    }
-
-    fun isSentenceStarred(sentenceId: String): Boolean {
-        @Suppress("UNUSED_EXPRESSION")
-        notebookRevision
-        return notebook.isSentenceStarred(sentenceId)
-    }
-
-    fun toggleSentenceStar(sentenceId: String? = breakdown?.explanation?.id): Boolean {
-        val id = sentenceId ?: return false
-        val st = breakdown
-        if (st?.explanation?.id == id) ensureRecordedForStar(st, st.explanation)
-        val res = notebook.toggleSentenceStar(id)
-        notebookRevision++
-        return res
-    }
-
-    fun isVocabStarred(vocab: VocabEntry): Boolean {
-        @Suppress("UNUSED_EXPRESSION")
-        notebookRevision
-        return notebook.isVocabStarred(vocab.lemma.ifBlank { vocab.surface })
-    }
-
-    fun toggleVocabStar(vocab: VocabEntry, expl: SentenceExplanation? = breakdown?.explanation): Boolean {
-        val e = expl ?: return false
-        val st = breakdown
-        if (st?.explanation?.id == e.id) ensureRecordedForStar(st, e)
-        val res = notebook.toggleVocabStar(vocab, e, st?.cursorRef, now())
-        notebookRevision++
-        return res
-    }
-
-    fun toggleVocabStar(item: StarredVocab): Boolean {
-        val res = notebook.toggleVocabStar(item, now())
-        notebookRevision++
-        return res
-    }
-
-    fun isGrammarStarred(grammar: GrammarPoint): Boolean {
-        @Suppress("UNUSED_EXPRESSION")
-        notebookRevision
-        return notebook.isGrammarStarred(grammar.pattern)
-    }
-
-    fun toggleGrammarStar(grammar: GrammarPoint, expl: SentenceExplanation? = breakdown?.explanation): Boolean {
-        val e = expl ?: return false
-        val st = breakdown
-        if (st?.explanation?.id == e.id) ensureRecordedForStar(st, e)
-        val res = notebook.toggleGrammarStar(grammar, e, st?.cursorRef, now())
-        notebookRevision++
-        return res
-    }
-
-    fun toggleGrammarStar(item: StarredGrammar): Boolean {
-        val res = notebook.toggleGrammarStar(item, now())
-        notebookRevision++
-        return res
     }
 
     // ------------------------------------------------------------------------------- ◀ / ▶ line navigation (A4)
@@ -824,7 +686,7 @@ class AiLearningController(
             val local: Pair<SentenceExplanation, List<FollowUpMessage>>? = withContext(io) {
                 val cached = if (cacheEnabled && !inFlight.containsKey(key)) runCatching { cache.get(key) }.getOrNull() else null
                 val e = cached ?: runCatching { pack?.lookup(ref?.scene, ref?.token, req) }.getOrNull()
-                e?.let { it to recordAndLoadThread(st, it) }
+                e?.let { it to loadThread(it) }
             }
             if (breakdown !== st || token.isCancelled) return@launch
             when {
@@ -832,7 +694,6 @@ class AiLearningController(
                     if (!OfflineAiPack.isPackExplanation(local.first)) recordPrefetchHitIfAny(key, joinedExisting = false)
                     st.status = AiStatus.Ready(local.first)
                     st.thread = local.second
-                    notebookRevision++
                 }
                 configured -> startOnline(st, req, force = false)
                 else -> st.status = AiStatus.Error(AiErrorCode.NOT_CONFIGURED, validationError ?: errorText(AiErrorCode.NOT_CONFIGURED))
@@ -840,14 +701,9 @@ class AiLearningController(
         }
     }
 
-    /** Records [e] in the notebook and loads its follow-up thread (cache, else notebook). Runs on [io]. */
-    private fun recordAndLoadThread(st: AiBreakdownState, e: SentenceExplanation): List<FollowUpMessage> {
-        runCatching { notebook.recordSentence(st.cursorRef, e, now()) }
-        val th = runCatching { cache.thread(e.id) }.getOrDefault(emptyList())
-            .ifEmpty { runCatching { notebook.loadThread(e.id) }.getOrDefault(emptyList()) }
-        if (th.isNotEmpty()) runCatching { notebook.saveThread(e.id, th) }
-        return th
-    }
+    /** Loads the saved follow-up thread of [e] from the explanation cache. Runs on [io]. */
+    private fun loadThread(e: SentenceExplanation): List<FollowUpMessage> =
+        runCatching { cache.thread(e.id) }.getOrDefault(emptyList())
 
     /** Online request (single-flight with background prefetch unless [force]); see [explain]. */
     private fun startOnline(st: AiBreakdownState, reqIn: ExplainRequest, force: Boolean) {
@@ -877,7 +733,7 @@ class AiLearningController(
             val outcome: Result<Pair<SentenceExplanation, List<FollowUpMessage>>> = try {
                 withContext(io) {
                     val e = def.await()
-                    Result.success(e to recordAndLoadThread(st, e))
+                    Result.success(e to loadThread(e))
                 }
             } catch (c: CancellationException) {
                 if (!joined) token.cancel()
@@ -892,7 +748,6 @@ class AiLearningController(
                 onSuccess = { (e, th) ->
                     st.status = AiStatus.Ready(e)
                     st.thread = th
-                    notebookRevision++
                 },
                 onFailure = { t ->
                     val ae = t as? AiException
@@ -977,15 +832,6 @@ class AiLearningController(
                 onSuccess = { answer ->
                     val newThread = history + FollowUpMessage("u" + answer.id, FollowUpMessage.ROLE_USER, q, answer.createdAt) + answer
                     st.thread = newThread
-                    scope.launch {
-                        withContext(io) {
-                            runCatching {
-                                ensureRecordedForStar(st, expl)
-                                notebook.saveThread(expl.id, newThread)
-                            }
-                        }
-                        notebookRevision++
-                    }
                 },
                 onFailure = { t ->
                     val ae = t as? AiException

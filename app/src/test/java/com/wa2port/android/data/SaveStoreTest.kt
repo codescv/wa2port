@@ -58,6 +58,28 @@ class SaveStoreTest {
     }
 
     @Test
+    fun latestContinuableTimestampFollowsAutoQuickAndManualSlots() = runBlocking {
+        // The title 「同步存档」 time and 「继续」 share this resolution: newest of auto / quick / 1..36.
+        val store = SaveStore(dir)
+        assertNull(store.latestContinuable()?.timestamp)
+        store.write(SaveStore.AUTO_SLOT, data(1_000))
+        assertEquals(1_000L, store.latestContinuable()?.timestamp)
+        store.write(SaveStore.QUICK_SLOT, data(2_000))
+        assertEquals(SaveStore.QUICK_SLOT, store.latestContinuable()?.slot)
+        assertEquals(2_000L, store.latestContinuable()?.timestamp)
+        store.write(SaveStore.SLOT_COUNT, data(3_000))
+        assertEquals(SaveStore.SLOT_COUNT, store.latestContinuable()?.slot)
+        assertEquals(3_000L, store.latestContinuable()?.timestamp)
+        // A cloud-downloaded newer autosave (written straight to disk) wins on the next re-scan.
+        store.write(SaveStore.AUTO_SLOT, data(4_000, "2001"))
+        assertEquals(SaveStore.AUTO_SLOT, store.latestContinuable()?.slot)
+        assertEquals(4_000L, store.latestContinuable()?.timestamp)
+        // Deleting it falls back to the next newest.
+        store.delete(SaveStore.AUTO_SLOT)
+        assertEquals(3_000L, store.latestContinuable()?.timestamp)
+    }
+
+    @Test
     fun quickSaveKeepsPreviousForUndo() = runBlocking {
         val store = SaveStore(dir)
         store.write(SaveStore.QUICK_SLOT, data(1, "1001"))

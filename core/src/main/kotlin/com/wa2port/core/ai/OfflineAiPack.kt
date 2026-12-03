@@ -711,7 +711,7 @@ class OfflineAiPack private constructor(
         return e.toExplanation(req, idFor(req), modelLabel, meta.promptVersion, meta.createdAt)
     }
 
-    /** Stable explanation id (notebook / follow-up thread key), distinct from online cache keys. */
+    /** Stable explanation id (follow-up thread key), distinct from online cache keys. */
     fun idFor(req: ExplainRequest): String = ExplainCache.key(req, modelLabel)
 
     /** Every decoded raw block (tests / clean-room leak audits). */

@@ -50,7 +50,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wa2port.android.AppViewModel
-import com.wa2port.android.ai.NotebookOverlay
 import com.wa2port.android.data.DisplayLang
 import com.wa2port.android.data.SaveStore
 import com.wa2port.android.data.WindowMode
@@ -167,13 +166,12 @@ fun GameScreen(vm: AppViewModel, session: GameSession) {
         session.movieFinished()
     }
 
-    // While the AI sheet is up (notebook closed, no movie) its own BackHandler slides it down
+    // While the AI sheet is up (no movie) its own BackHandler slides it down
     // (AiBreakdownOverlay); this one stays out of the way so the sheet always wins.
-    val aiSheetOwnsBack = vm.ai.breakdown != null && !vm.ai.notebookOpen && session.movie == null
+    val aiSheetOwnsBack = vm.ai.breakdown != null && session.movie == null
     BackHandler(enabled = !aiSheetOwnsBack) {
         when {
             session.movie != null -> if (movieGate?.requestSkip() != false) finishMovie()
-            vm.ai.notebookOpen -> vm.ai.closeNotebook(session)
             vm.ai.breakdown != null -> vm.ai.close(session)
             session.overlay != Overlay.NONE -> session.overlay = Overlay.NONE
             session.windowHidden -> session.windowHidden = false
@@ -433,8 +431,8 @@ fun GameScreen(vm: AppViewModel, session: GameSession) {
                 }
             }
             // Gesture layer above text, below interactive controls. Inert while any overlay or the AI
-            // breakdown / notebook is open, so nothing drawn above it can leak taps / swipes into the stage.
-            val stageInteractive = session.overlay == Overlay.NONE && vm.ai.breakdown == null && !vm.ai.notebookOpen
+            // breakdown is open, so nothing drawn above it can leak taps / swipes into the stage.
+            val stageInteractive = session.overlay == Overlay.NONE && vm.ai.breakdown == null
             Box(
                 Modifier.fillMaxSize().then(
                     if (stageInteractive) {
@@ -571,7 +569,6 @@ fun GameScreen(vm: AppViewModel, session: GameSession) {
                 onLog = { session.overlay = Overlay.BACKLOG },
                 onConfig = { session.overlay = Overlay.CONFIG },
                 onTitle = { vm.exitToTitle(autoSave = true) },
-                onNotebook = { vm.ai.openNotebook(session) },
             )
             Overlay.BACKLOG -> {
                 val entries = remember { session.backlog() }
@@ -646,13 +643,6 @@ fun GameScreen(vm: AppViewModel, session: GameSession) {
                 backEnabled = session.movie == null,
             )
         }
-        if (vm.ai.notebookOpen && vm.ai.breakdown == null) {
-            NotebookOverlay(
-                ai = vm.ai,
-                onReplayVoice = { v -> session.audio.replayVoice(v) },
-                onClose = { vm.ai.closeNotebook(session) },
-            )
-        }
 
         // 「撤销 Undo」 pill after an in-session load / quick save (expires after UNDO_WINDOW_MS).
         // Portrait: just above the bottom bar (thumb zone); landscape: top centre.
@@ -725,7 +715,7 @@ private fun tryVoiceTap(vm: AppViewModel, session: GameSession, advHit: AdvHitBo
 private fun tryAiPillTap(vm: AppViewModel, session: GameSession, advHit: AdvHitBox, p: Offset): Boolean {
     val line = session.line ?: return false
     if (session.windowHidden || line.jp.isEmpty || session.overlay != Overlay.NONE) return false
-    if (vm.ai.breakdown != null || vm.ai.notebookOpen) return false
+    if (vm.ai.breakdown != null) return false
     if (advHit.aiRect?.contains(p) != true) return false
     vm.ai.open(session, line, null, Overlay.NONE)
     return true
@@ -753,7 +743,7 @@ private fun tryFuriganaTap(
     val line = session.line ?: return false
     val novel = s.windowMode == WindowMode.NOVEL || session.stage.novelMode
     if (s.furiganaMode != FuriganaMode.TAP || session.windowHidden || session.choices.isNotEmpty() || !session.revealDone) return false
-    if (session.skipToggle || session.autoMode || session.overlay != Overlay.NONE || vm.ai.breakdown != null || vm.ai.notebookOpen) return false
+    if (session.skipToggle || session.autoMode || session.overlay != Overlay.NONE || vm.ai.breakdown != null) return false
     if (novel) {
         val hit = advHit.pageAutoRubyAt(session.backend.text, p) ?: return false
         val activePage = session.page.ifEmpty { listOf(line) }
