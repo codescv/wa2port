@@ -53,6 +53,50 @@ class DiagnosticLogTest {
     }
 
     @Test
+    fun multiLineAndEscapedNewlineSecretsAreRedactedInRingAndRedactorWithoutStackOverflow() {
+        val now = Instant.parse("2026-12-12T08:00:00.000Z").toEpochMilli()
+        val ring = DiagnosticRingBuffer(
+            maxEntries = 100,
+            maxBytes = 64 * 1024,
+            clockMs = { now },
+            zoneIdProvider = { ZoneOffset.UTC },
+        )
+        val multiLineInputs = listOf(
+            "err\npassword=nlPw" to listOf("nlPw"),
+            "err\nBearer abcdefghijkl" to listOf("abcdefghijkl"),
+            "err\nBasic dXNlcjpwYXNz" to listOf("dXNlcjpwYXNz"),
+            "err\nAuthorization: Bearer short" to listOf("short"),
+            "err\ntoken=nlTok12345" to listOf("nlTok12345"),
+            "err\nhttps://u:pw@dav.example.org/sync" to listOf(":pw@"),
+            "err\nAIzaSyAbCdEfGhIjKlMnOpQrStUvWx" to listOf("AIzaSyAbCdEfGhIjKlMnOpQrStUvWx"),
+        )
+        for ((raw, forbidden) in multiLineInputs) {
+            ring.log("SYNC", raw)
+            val line = ring.recentLines(1).single()
+            for (secret in forbidden) {
+                assertFalse(line.contains(secret), "Leaked '$secret' in ring line: $line")
+            }
+            // Defensive re-redaction on already-escaped literal \n strings must also catch all classes & stay idempotent.
+            val escaped = raw.replace("\n", "\\n")
+            val redactedEscaped = DiagnosticLogRedactor.redact(escaped)
+            for (secret in forbidden) {
+                assertFalse(redactedEscaped.contains(secret), "Leaked '$secret' in escaped redaction: $redactedEscaped")
+            }
+            assertEquals(redactedEscaped, DiagnosticLogRedactor.redact(redactedEscaped))
+        }
+        // Verify non-secret word ending in 'n' before password is not falsely matched, while escaped \npassword IS.
+        assertEquals("runpassword=keep", DiagnosticLogRedactor.redact("runpassword=keep"))
+        assertEquals("err\\npassword=<redacted>", DiagnosticLogRedactor.redact("err\\npassword=nlPw"))
+        assertEquals("err\\ntoken=nlTo…", DiagnosticLogRedactor.redact("err\\ntoken=nlTok12345"))
+
+        // N1: Long 10,000-char JSON secret, Wi-Fi P: secret, and JSON token values must not StackOverflowError on JVM.
+        val longVal = "A".repeat(10_000)
+        assertEquals("""{"password":"<redacted>"}""", DiagnosticLogRedactor.redact("""{"password":"$longVal"}"""))
+        assertEquals("WIFI:T:WPA;S:Net;P:<redacted>;H:false;;", DiagnosticLogRedactor.redact("WIFI:T:WPA;S:Net;P:$longVal;H:false;;"))
+        assertEquals("""{"token":"AAAA…"}""", DiagnosticLogRedactor.redact("""{"token":"$longVal"}"""))
+    }
+
+    @Test
     fun ringBufferEnforcesBoundsFormatsLocalOffsetNeverZAndRedactsBeforeTruncating() {
         var now = Instant.parse("2026-12-12T08:00:00.123Z").toEpochMilli()
         val ring = DiagnosticRingBuffer(

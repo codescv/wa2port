@@ -27,27 +27,27 @@ object DiagnosticLogRedactor {
     private const val TOKEN_KEY = "(?:tok|token)"
 
     private val wifiPassword = Regex(
-        """(WIFI:(?:[A-Za-z]{1,8}:(?:\\.|[^;\\])*;)*?P:)(?:\\.|[^;\\])*""",
+        """(WIFI:(?:[A-Za-z]{1,8}:(?:[^;\\]++|\\.)*+;)*?P:)(?:[^;\\]++|\\.)*+""",
         RegexOption.IGNORE_CASE,
     )
 
     private val urlCredentials = Regex(
-        """(https?|ftps?|webdavs?|wss?)://([^/\s:@]+):([^/\s@]+)@""",
+        """(https?|ftps?|webdavs?|wss?)://([^/\s:@]+):((?:(?!\\n)[^/\s@])+)@""",
         RegexOption.IGNORE_CASE,
     )
 
     private val authHeader = Regex(
-        """(Authorization\s*:\s*)(Bearer|Basic)(\s+)(?!$REDACTED_LITERAL)$VALUE""",
+        """(?:(?<=\\n)|\b)(Authorization\s*:\s*)(Bearer|Basic)(\s+)(?!$REDACTED_LITERAL)$VALUE""",
         RegexOption.IGNORE_CASE,
     )
 
     private val standaloneAuthScheme = Regex(
-        """\b(Bearer|Basic)\s+(?!$REDACTED_LITERAL)[A-Za-z0-9._~+/=-]{8,}""",
+        """(?:(?<=\\n)|\b)(Bearer|Basic)\s+(?!$REDACTED_LITERAL)[A-Za-z0-9._~+/=-]{8,}""",
         RegexOption.IGNORE_CASE,
     )
 
     private val jsonSecret = Regex(
-        """("$SECRET_KEY"\s*:\s*)"(?:\\.|[^"\\])*"""",
+        """("$SECRET_KEY"\s*:\s*)"(?:[^"\\]++|\\.)*+"""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -57,19 +57,19 @@ object DiagnosticLogRedactor {
     )
 
     private val kvSecret = Regex(
-        """(?<![A-Za-z0-9_-])($SECRET_KEY)(\s*[=:]\s*)(?!$REDACTED_LITERAL)$VALUE""",
+        """(?:(?<=\\n)|(?<![A-Za-z0-9_-]))($SECRET_KEY)(\s*[=:]\s*)(?!$REDACTED_LITERAL)$VALUE""",
         RegexOption.IGNORE_CASE,
     )
 
     private val googleApiKey = Regex("""AIza[0-9A-Za-z_-]{20,}""")
 
     private val jsonToken = Regex(
-        """("$TOKEN_KEY"\s*:\s*)"((?:\\.|[^"\\])*)"""",
+        """("$TOKEN_KEY"\s*:\s*)"((?:[^"\\]++|\\.)*+)"""",
         RegexOption.IGNORE_CASE,
     )
 
     private val kvToken = Regex(
-        """(?<![A-Za-z0-9_-])($TOKEN_KEY)(\s*=\s*)($VALUE)""",
+        """(?:(?<=\\n)|(?<![A-Za-z0-9_-]))($TOKEN_KEY)(\s*=\s*)($VALUE)""",
         RegexOption.IGNORE_CASE,
     )
 

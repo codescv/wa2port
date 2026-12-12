@@ -44,10 +44,11 @@ class DiagnosticRingBuffer(
     /** Records one sanitized, redacted breadcrumb line into the in-memory ring buffer. */
     fun log(tag: String, message: String, epochMs: Long = clockMs()) {
         val cleanTag = sanitizeTag(tag)
-        val collapsed = collapseNewlines(message)
-        // Redact BEFORE truncating so truncation can never split a secret token.
-        val redacted = DiagnosticLogRedactor.redact(collapsed)
-        val boundedMsg = truncateCharsSafe(redacted, MAX_MESSAGE_CHARS)
+        // Redact raw text BEFORE collapsing newlines and BEFORE truncating so secrets at the
+        // start of any line are always caught and truncation can never split a secret token.
+        val redacted = DiagnosticLogRedactor.redact(message)
+        val collapsed = collapseNewlines(redacted)
+        val boundedMsg = truncateCharsSafe(collapsed, MAX_MESSAGE_CHARS)
         val ts = formatIsoLocalOffset(epochMs, zoneIdProvider())
         var formatted = "$ts [$cleanTag] $boundedMsg"
         var bytes = formatted.toByteArray(Charsets.UTF_8).size + 1

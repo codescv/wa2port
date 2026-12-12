@@ -471,9 +471,11 @@ fun AgentFeedbackDialog(
         scope.launch {
             val stagedResult = runCatching {
                 withContext(Dispatchers.IO) {
-                    val dir = prepareFeedbackCacheDir(context)
                     val staged = ArrayList<StagedFeedbackAttachment>(2)
+                    var feedbackDir: File? = null
                     if (imageUri != null) {
+                        val dir = prepareFeedbackCacheDir(context)
+                        feedbackDir = dir
                         val (file, mimeType) = copyFeedbackImage(context, dir, imageUri, attachedImageName)
                         val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                         staged += StagedFeedbackAttachment(
@@ -484,53 +486,57 @@ fun AgentFeedbackDialog(
                     }
                     var logFileName: String? = null
                     if (attachLogs) {
-                        val nowMs = System.currentTimeMillis()
-                        val subjectForLog = AgentFeedbackHelper.buildSubject(
-                            feedbackText = feedbackText,
-                            version = resolvedVersion,
-                            title = title,
-                        )
-                        val systemLines = AndroidLogcatReader().readRecent(
-                            pid = Process.myPid(),
-                            windowMs = ProcessLogcatReader.DEFAULT_WINDOW_MS,
-                            maxLines = ProcessLogcatReader.DEFAULT_MAX_LINES,
-                            timeoutMs = ProcessLogcatReader.DEFAULT_TIMEOUT_MS,
-                        )
-                        val recentCrash = CrashLogRecorder.readRecentCrashIfFresh(context, nowMs = nowMs)
-                        val stateLines = buildList {
-                            effectiveGameContext?.let { gc ->
-                                add("scene=${gc.scene} line=${gc.lineNo ?: -1} replay=${gc.inReplayMode}")
-                                gc.windowMode?.let { add("windowMode=$it") }
-                                gc.displayLang?.let { add("displayLang=$it") }
-                                gc.textScalePercent?.let { add("textScale=$it%") }
+                        // Degrade gracefully if diagnostic log staging fails so feedback still sends.
+                        runCatching {
+                            val dir = feedbackDir ?: prepareFeedbackCacheDir(context)
+                            val nowMs = System.currentTimeMillis()
+                            val subjectForLog = AgentFeedbackHelper.buildSubject(
+                                feedbackText = feedbackText,
+                                version = resolvedVersion,
+                                title = title,
+                            )
+                            val systemLines = AndroidLogcatReader().readRecent(
+                                pid = Process.myPid(),
+                                windowMs = ProcessLogcatReader.DEFAULT_WINDOW_MS,
+                                maxLines = ProcessLogcatReader.DEFAULT_MAX_LINES,
+                                timeoutMs = ProcessLogcatReader.DEFAULT_TIMEOUT_MS,
+                            )
+                            val recentCrash = CrashLogRecorder.readRecentCrashIfFresh(context, nowMs = nowMs)
+                            val stateLines = buildList {
+                                effectiveGameContext?.let { gc ->
+                                    add("scene=${gc.scene} line=${gc.lineNo ?: -1} replay=${gc.inReplayMode}")
+                                    gc.windowMode?.let { add("windowMode=$it") }
+                                    gc.displayLang?.let { add("displayLang=$it") }
+                                    gc.textScalePercent?.let { add("textScale=$it%") }
+                                }
+                                add("appLanguage=${settings.appLanguage.name}")
+                                add("orientation=${settings.orientation.name}")
                             }
-                            add("appLanguage=${settings.appLanguage.name}")
-                            add("orientation=${settings.orientation.name}")
+                            val reportText = Wa2DiagLog.buildExportReport(
+                                subject = subjectForLog,
+                                versionName = resolvedVersion,
+                                versionCode = BuildConfig.VERSION_CODE,
+                                osInfo = osInfo,
+                                deviceInfo = deviceInfo,
+                                locale = localeTag,
+                                userTitle = title,
+                                userDescription = feedbackText,
+                                stateLines = stateLines,
+                                previousCrash = recentCrash,
+                                systemLogLines = systemLines,
+                                nowMs = nowMs,
+                            )
+                            val name = Wa2DiagLog.formatAttachmentFilename(nowMs = nowMs)
+                            val logFile = File(dir, name)
+                            logFile.writeText(reportText, Charsets.UTF_8)
+                            val logUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", logFile)
+                            staged += StagedFeedbackAttachment(
+                                contentUri = logUri,
+                                mimeType = FeedbackEmailTargetResolver.TEXT_PLAIN_MIME,
+                                displayName = name,
+                            )
+                            logFileName = name
                         }
-                        val reportText = Wa2DiagLog.buildExportReport(
-                            subject = subjectForLog,
-                            versionName = resolvedVersion,
-                            versionCode = BuildConfig.VERSION_CODE,
-                            osInfo = osInfo,
-                            deviceInfo = deviceInfo,
-                            locale = localeTag,
-                            userTitle = title,
-                            userDescription = feedbackText,
-                            stateLines = stateLines,
-                            previousCrash = recentCrash,
-                            systemLogLines = systemLines,
-                            nowMs = nowMs,
-                        )
-                        val name = Wa2DiagLog.formatAttachmentFilename(nowMs = nowMs)
-                        val logFile = File(dir, name)
-                        logFile.writeText(reportText, Charsets.UTF_8)
-                        val logUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", logFile)
-                        staged += StagedFeedbackAttachment(
-                            contentUri = logUri,
-                            mimeType = FeedbackEmailTargetResolver.TEXT_PLAIN_MIME,
-                            displayName = name,
-                        )
-                        logFileName = name
                     }
                     staged to logFileName
                 }
