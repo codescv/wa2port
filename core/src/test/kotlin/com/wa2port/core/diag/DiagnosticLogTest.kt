@@ -43,6 +43,11 @@ class DiagnosticLogTest {
             // Session / announce tokens (4-char prefix + ellipsis; <=4 chars -> ellipsis)
             """{"tok":"abcdef123456","token":"xy"}""" to """{"tok":"abcd…","token":"…"}""",
             "tok=987654321 token=1234" to "tok=9876… token=…",
+            // B2: double- and single-quoted KV secrets and tokens (including after escaped \n)
+            """password="hunter2q" api_key='akq123' secret: 'scq456' x-api-key: "xak789"""" to
+                """password="<redacted>" api_key='<redacted>' secret: '<redacted>' x-api-key: "<redacted>"""",
+            """token="abcdef123456" tok='987654321' err\npassword="nlQuoted" err\ntoken='nlTok999'""" to
+                """token="abcd…" tok='9876…' err\npassword="<redacted>" err\ntoken='nlTo…'""",
         )
         for ((input, expected) in cases) {
             val once = DiagnosticLogRedactor.redact(input)
