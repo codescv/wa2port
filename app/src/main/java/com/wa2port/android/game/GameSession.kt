@@ -9,6 +9,7 @@ import com.wa2port.android.bridge.RenderBackend
 import com.wa2port.android.bridge.StageHandle
 import com.wa2port.android.data.SaveStore
 import com.wa2port.android.data.Settings
+import com.wa2port.core.diag.Wa2DiagLog
 import com.wa2port.core.engine.ChoiceOption
 import com.wa2port.core.engine.DialogueLine
 import com.wa2port.core.engine.EngineEvent
@@ -230,6 +231,7 @@ class GameSession(
         if (ch != choices) choices = ch
         // Autosave on every scene change (never in Scene Replay; needs a line so it is resumable).
         if (line != null && !inReplayMode && engine.scene != lastAutoSavedScene) {
+            Wa2DiagLog.log("ENGINE", "scene=${engine.scene} prev=${lastAutoSavedScene ?: "none"}")
             lastAutoSavedScene = engine.scene
             autoSave(captureThumb = true)
         }
@@ -381,6 +383,7 @@ class GameSession(
             writeSystem(system)
             true
         }.getOrDefault(false)
+        Wa2DiagLog.log("ENGINE", "save slot=$slot scene=${engine.scene} ok=$ok")
         if (ok) runCatching { onSaveCompleted(false) }
         return ok
     }
@@ -392,12 +395,16 @@ class GameSession(
      */
     suspend fun loadFrom(slot: Int, isUndo: Boolean = false, undoMessage: String = Wa2I18n.s.toastLoaded): Boolean {
         if (inReplayMode) return false
-        val data = saves.read(slot) ?: return false
+        val data = saves.read(slot) ?: run {
+            Wa2DiagLog.log("ENGINE", "load slot=$slot missing")
+            return false
+        }
         val backedUp = !isUndo && line != null && runCatching {
             saves.write(SaveStore.UNDO_SLOT, engine.save(null))
             true
         }.getOrDefault(false)
         loadData(data)
+        Wa2DiagLog.log("ENGINE", "load slot=$slot scene=${engine.scene} undo=$isUndo")
         if (backedUp) offerUndo(undoMessage) { undoLoad() }
         return true
     }

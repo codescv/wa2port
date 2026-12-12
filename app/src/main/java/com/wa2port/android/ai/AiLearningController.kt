@@ -31,6 +31,7 @@ import com.wa2port.core.ai.SemanticChunk
 import com.wa2port.core.ai.SentenceExplanation
 import com.wa2port.core.ai.SpanAlign
 import com.wa2port.core.ai.formatContextLine
+import com.wa2port.core.diag.Wa2DiagLog
 import com.wa2port.core.engine.DialogueLine
 import com.wa2port.core.engine.LineRef
 import com.wa2port.core.engine.VoiceRef
@@ -720,6 +721,8 @@ class AiLearningController(
         // explain may do a token exchange + the call + one nudge retry, hence 2 × timeout + slack
         // (a "thinking" HTTP 400 that triggers the no-thinkingConfig retry comes back immediately).
         val deadlineMs = 2L * ai.timeoutMs + 10_000L
+        val modelName = AiEndpoints.sanitizeModel(ai.model)
+        Wa2DiagLog.log("AI", "explain start provider=${ai.providerType} model=$modelName force=$force")
         val (def, joined) = acquireOrStartExplain(key, req, useSingleFlight, token)
         if (useSingleFlight) recordPrefetchHitIfAny(key, joined)
         explainJob = scope.launch {
@@ -746,16 +749,26 @@ class AiLearningController(
             if (breakdown !== st) return@launch // stale result for a closed / replaced sheet
             outcome.fold(
                 onSuccess = { (e, th) ->
+                    Wa2DiagLog.log("AI", "explain ok model=${e.model} chunks=${e.chunks.size}")
                     st.status = AiStatus.Ready(e)
                     st.thread = th
                 },
                 onFailure = { t ->
                     val ae = t as? AiException
                     st.status = when {
-                        timedOut -> AiStatus.Error(AiErrorCode.TIMEOUT, Wa2I18n.s.aiRequestTimedOutAfter(deadlineMs / 1000))
+                        timedOut -> {
+                            Wa2DiagLog.log("AI", "explain timeout after ${deadlineMs / 1000}s")
+                            AiStatus.Error(AiErrorCode.TIMEOUT, Wa2I18n.s.aiRequestTimedOutAfter(deadlineMs / 1000))
+                        }
                         ae?.code == AiErrorCode.CANCELLED -> return@fold
-                        ae != null -> AiStatus.Error(ae.code, ae.message ?: ae.code.name)
-                        else -> AiStatus.Error(AiErrorCode.NETWORK, "${t.javaClass.simpleName}: ${t.message}")
+                        ae != null -> {
+                            Wa2DiagLog.log("AI", "explain error code=${ae.code.name}: ${ae.message}")
+                            AiStatus.Error(ae.code, ae.message ?: ae.code.name)
+                        }
+                        else -> {
+                            Wa2DiagLog.log("AI", "explain error ${t.javaClass.simpleName}: ${t.message}")
+                            AiStatus.Error(AiErrorCode.NETWORK, "${t.javaClass.simpleName}: ${t.message}")
+                        }
                     }
                 },
             )

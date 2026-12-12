@@ -30,6 +30,7 @@ import com.wa2port.android.sync.TitleSyncController
 import com.wa2port.android.ui.ConfigCategory
 import com.wa2port.android.update.UpdateController
 import com.wa2port.core.archive.Wa2Assets
+import com.wa2port.core.diag.Wa2DiagLog
 import com.wa2port.core.engine.SystemData
 import com.wa2port.core.engine.Wa2Engine
 import com.wa2port.core.i18n.Wa2I18n
@@ -281,6 +282,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (root?.absolutePath != assetRoot?.absolutePath) {
                 closeEngine()
                 assetRoot = root
+                Wa2DiagLog.log("APP", "assets root=${root?.name ?: "none"} candidates=${list.size}")
             }
         }
     }
@@ -372,12 +374,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val s = newSession() ?: return@launch
                 if (!s.startNew(scene)) {
+                    Wa2DiagLog.log("ENGINE", "startNew failed scene=$scene")
                     error = Wa2I18n.s.vmCannotStartScene(scene)
                     return@launch
                 }
+                Wa2DiagLog.log("ENGINE", "startNew ok scene=$scene")
                 resetTo(Screen.Title)
                 navigate(Screen.Game)
             } catch (t: Throwable) {
+                Wa2DiagLog.log("ENGINE", "startNew error scene=$scene: ${t.javaClass.simpleName}: ${t.message}")
                 error = Wa2I18n.s.vmStartFailed(t.message ?: t.javaClass.simpleName)
             } finally {
                 busy = null
@@ -391,12 +396,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             busy = Wa2I18n.s.vmLoading
             try {
-                val data = saves.read(slot) ?: run { error = Wa2I18n.s.vmSaveUnreadable; return@launch }
+                val data = saves.read(slot) ?: run {
+                    Wa2DiagLog.log("ENGINE", "loadGame unreadable slot=$slot")
+                    error = Wa2I18n.s.vmSaveUnreadable
+                    return@launch
+                }
                 val s = newSession() ?: return@launch
                 s.loadData(data)
+                Wa2DiagLog.log("ENGINE", "loadGame ok slot=$slot scene=${s.engine.scene}")
                 resetTo(Screen.Title)
                 navigate(Screen.Game)
             } catch (t: Throwable) {
+                Wa2DiagLog.log("ENGINE", "loadGame error slot=$slot: ${t.javaClass.simpleName}: ${t.message}")
                 error = Wa2I18n.s.vmLoadFailed(t.message ?: t.javaClass.simpleName)
             } finally {
                 busy = null
@@ -412,11 +423,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val s = newSession() ?: return@launch
                 if (!s.startReplay(slotNumber, fallbackScript)) {
+                    Wa2DiagLog.log("ENGINE", "startReplay failed slot=$slotNumber")
                     error = Wa2I18n.s.vmCannotStartReplay(slotNumber)
                     return@launch
                 }
+                Wa2DiagLog.log("ENGINE", "startReplay ok slot=$slotNumber scene=${s.engine.scene}")
                 if (backStack.lastOrNull() != Screen.Game) navigate(Screen.Game)
             } catch (t: Throwable) {
+                Wa2DiagLog.log("ENGINE", "startReplay error slot=$slotNumber: ${t.javaClass.simpleName}: ${t.message}")
                 error = Wa2I18n.s.vmStartFailed(t.message ?: t.javaClass.simpleName)
             } finally {
                 busy = null

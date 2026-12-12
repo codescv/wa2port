@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Process
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.activity.compose.BackHandler
@@ -65,10 +66,16 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.wa2port.android.BuildConfig
 import com.wa2port.android.data.Settings
+import com.wa2port.android.diag.AndroidLogcatReader
+import com.wa2port.android.diag.CrashLogRecorder
 import com.wa2port.android.game.GameSession
 import com.wa2port.android.update.UpdateController
 import com.wa2port.android.update.UpdateState
+import com.wa2port.core.diag.CrashLogStorage
+import com.wa2port.core.diag.ProcessLogcatReader
+import com.wa2port.core.diag.Wa2DiagLog
 import com.wa2port.core.i18n.Wa2I18n
 import com.wa2port.core.update.AgentFeedbackHelper
 import com.wa2port.core.update.AgentFeedbackMail
@@ -388,6 +395,7 @@ fun AgentFeedbackDialog(
     var attachedImageUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     var attachedImageName by rememberSaveable { mutableStateOf<String?>(null) }
     var includeGameContext by rememberSaveable { mutableStateOf(true) }
+    var includeDiagnosticLogs by rememberSaveable { mutableStateOf(true) }
     var statusMessage by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var sending by remember { mutableStateOf(false) }
 
@@ -432,40 +440,129 @@ fun AgentFeedbackDialog(
             statusMessage = emailError to true
             return
         }
-        if (title.isBlank() && feedbackText.isBlank()) {
+        // Toggling diagnostic logs ON never bypasses the content gate (title, description, or image required).
+        if (title.isBlank() && feedbackText.isBlank() && attachedImageUri == null) {
             statusMessage = strings.feedbackErrEnterContent to true
             return
         }
         val imageUri = attachedImageUri
+        val attachLogs = includeDiagnosticLogs
         val deviceInfo = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})"
-        val mail = AgentFeedbackHelper.prepareMail(
-            email = email,
-            feedbackText = feedbackText,
-            version = resolvedVersion,
-            deviceInfo = deviceInfo,
-            gameContext = if (includeGameContext) gameContext else null,
-            title = title,
-            attachmentName = if (imageUri != null) attachedImageName ?: "image" else null,
-        )
-        if (imageUri == null) {
+        val osInfo = "Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
+        val localeTag = Locale.getDefault().toLanguageTag()
+        val effectiveGameContext = if (includeGameContext) gameContext else null
+        val imageLabel = if (imageUri != null) attachedImageName ?: "image" else null
+
+        if (imageUri == null && !attachLogs) {
+            val mail = AgentFeedbackHelper.prepareMail(
+                email = email,
+                feedbackText = feedbackText,
+                version = resolvedVersion,
+                deviceInfo = deviceInfo,
+                gameContext = effectiveGameContext,
+                title = title,
+            )
             statusMessage = launchMailto(context, mail)
             return
         }
+
         sending = true
         statusMessage = null
         scope.launch {
-            val copied = runCatching { withContext(Dispatchers.IO) { copyFeedbackImage(context, imageUri, attachedImageName) } }
-            sending = false
-            statusMessage = copied.fold(
-                onSuccess = { (file, mimeType) ->
-                    try {
+            val stagedResult = runCatching {
+                withContext(Dispatchers.IO) {
+                    val dir = prepareFeedbackCacheDir(context)
+                    val staged = ArrayList<StagedFeedbackAttachment>(2)
+                    if (imageUri != null) {
+                        val (file, mimeType) = copyFeedbackImage(context, dir, imageUri, attachedImageName)
                         val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                        launchImageMail(context, mail, contentUri, mimeType)
+                        staged += StagedFeedbackAttachment(
+                            contentUri = contentUri,
+                            mimeType = mimeType,
+                            displayName = imageLabel ?: file.name,
+                        )
+                    }
+                    var logFileName: String? = null
+                    if (attachLogs) {
+                        val nowMs = System.currentTimeMillis()
+                        val subjectForLog = AgentFeedbackHelper.buildSubject(
+                            feedbackText = feedbackText,
+                            version = resolvedVersion,
+                            title = title,
+                        )
+                        val systemLines = AndroidLogcatReader().readRecent(
+                            pid = Process.myPid(),
+                            windowMs = ProcessLogcatReader.DEFAULT_WINDOW_MS,
+                            maxLines = ProcessLogcatReader.DEFAULT_MAX_LINES,
+                            timeoutMs = ProcessLogcatReader.DEFAULT_TIMEOUT_MS,
+                        )
+                        val recentCrash = CrashLogRecorder.readRecentCrashIfFresh(context, nowMs = nowMs)
+                        val stateLines = buildList {
+                            effectiveGameContext?.let { gc ->
+                                add("scene=${gc.scene} line=${gc.lineNo ?: -1} replay=${gc.inReplayMode}")
+                                gc.windowMode?.let { add("windowMode=$it") }
+                                gc.displayLang?.let { add("displayLang=$it") }
+                                gc.textScalePercent?.let { add("textScale=$it%") }
+                            }
+                            add("appLanguage=${settings.appLanguage.name}")
+                            add("orientation=${settings.orientation.name}")
+                        }
+                        val reportText = Wa2DiagLog.buildExportReport(
+                            subject = subjectForLog,
+                            versionName = resolvedVersion,
+                            versionCode = BuildConfig.VERSION_CODE,
+                            osInfo = osInfo,
+                            deviceInfo = deviceInfo,
+                            locale = localeTag,
+                            userTitle = title,
+                            userDescription = feedbackText,
+                            stateLines = stateLines,
+                            previousCrash = recentCrash,
+                            systemLogLines = systemLines,
+                            nowMs = nowMs,
+                        )
+                        val name = Wa2DiagLog.formatAttachmentFilename(nowMs = nowMs)
+                        val logFile = File(dir, name)
+                        logFile.writeText(reportText, Charsets.UTF_8)
+                        val logUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", logFile)
+                        staged += StagedFeedbackAttachment(
+                            contentUri = logUri,
+                            mimeType = FeedbackEmailTargetResolver.TEXT_PLAIN_MIME,
+                            displayName = name,
+                        )
+                        logFileName = name
+                    }
+                    staged to logFileName
+                }
+            }
+            sending = false
+            statusMessage = stagedResult.fold(
+                onSuccess = { (attachments, logFileName) ->
+                    try {
+                        val mail = AgentFeedbackHelper.prepareMail(
+                            email = email,
+                            feedbackText = feedbackText,
+                            version = resolvedVersion,
+                            deviceInfo = deviceInfo,
+                            gameContext = effectiveGameContext,
+                            title = title,
+                            attachmentName = imageLabel,
+                            logAttachmentName = logFileName,
+                        )
+                        launchAttachmentsMail(context, mail, attachments)
                     } catch (e: Exception) {
                         strings.feedbackErrShareImage(e.message ?: e.javaClass.simpleName) to true
                     }
                 },
-                onFailure = { e -> strings.feedbackErrReadImage(e.message ?: e.javaClass.simpleName) to true },
+                onFailure = { e ->
+                    val detail = e.message ?: e.javaClass.simpleName
+                    val msg = if (imageUri != null) {
+                        strings.feedbackErrReadImage(detail)
+                    } else {
+                        strings.feedbackErrWriteLog(detail)
+                    }
+                    msg to true
+                },
             )
         }
     }
@@ -629,6 +726,29 @@ fun AgentFeedbackDialog(
                     }
                 }
 
+                OptionRow(strings.feedbackIncludeLogsLabel) {
+                    val toggle = @Composable {
+                        Segmented(
+                            options = listOf(true to strings.feedbackAttachOn, false to strings.feedbackAttachOff),
+                            selected = includeDiagnosticLogs,
+                            onSelect = { includeDiagnosticLogs = it },
+                        )
+                    }
+                    if (compact) {
+                        Column {
+                            toggle()
+                            Text(strings.feedbackIncludeLogsHint, color = Wa2Colors.TextDim, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+                        }
+                    } else {
+                        toggle()
+                        Text(
+                            "  ${strings.feedbackIncludeLogsHint}",
+                            color = Wa2Colors.TextDim,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+
                 val previewSubject = AgentFeedbackHelper.buildSubject(
                     feedbackText = feedbackText,
                     version = resolvedVersion,
@@ -650,7 +770,7 @@ fun AgentFeedbackDialog(
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
-            val canSend = emailError == null && (title.isNotBlank() || feedbackText.isNotBlank()) && !sending
+            val canSend = emailError == null && (title.isNotBlank() || feedbackText.isNotBlank() || attachedImageUri != null) && !sending
             FlowRow(
                 Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -659,6 +779,7 @@ fun AgentFeedbackDialog(
                 UpdateButton(
                     when {
                         sending -> strings.feedbackPreparingBtn
+                        attachedImageUri != null && includeDiagnosticLogs -> strings.feedbackSendWithAttachmentsBtn
                         attachedImageUri != null -> strings.feedbackSendWithImageBtn
                         else -> strings.feedbackSendBtn
                     },
@@ -680,8 +801,22 @@ fun AgentFeedbackDialog(
     }
 }
 
-/** FileProvider-shared cache subdirectory for feedback image copies (see `res/xml/file_paths.xml`). */
+/** FileProvider-shared cache subdirectory for feedback attachments (see `res/xml/file_paths.xml`). */
 private const val FEEDBACK_CACHE_DIR = "feedback"
+
+private data class StagedFeedbackAttachment(
+    val contentUri: Uri,
+    val mimeType: String,
+    val displayName: String,
+)
+
+/** Ensures `cacheDir/feedback` exists and purges ONLY stale files older than 24h (keeps fresh siblings). */
+private fun prepareFeedbackCacheDir(context: Context): File {
+    val dir = File(context.cacheDir, FEEDBACK_CACHE_DIR)
+    if (!dir.isDirectory && !dir.mkdirs()) throw IOException(Wa2I18n.s.feedbackErrCreateCacheDir)
+    CrashLogStorage.purgeStaleFiles(dir)
+    return dir
+}
 
 /** Display name of a picked document (`OpenableColumns.DISPLAY_NAME`), sanitized for the email body. */
 private fun queryImageDisplayName(context: Context, uri: Uri): String? {
@@ -696,25 +831,22 @@ private fun queryImageDisplayName(context: Context, uri: Uri): String? {
 }
 
 /**
- * Copies the picked image into `cacheDir/feedback` (replacing older copies) so it can be shared
- * through the app's FileProvider. Returns the copy and its MIME type. Runs on [Dispatchers.IO].
+ * Copies the picked image into `cacheDir/feedback` without wiping sibling staged files (such as
+ * diagnostic `.txt` logs). Returns the copy and its MIME type. Runs on [Dispatchers.IO].
  */
-private fun copyFeedbackImage(context: Context, source: Uri, displayName: String?): Pair<File, String> {
+private fun copyFeedbackImage(context: Context, dir: File, source: Uri, displayName: String?): Pair<File, String> {
     val resolver = context.contentResolver
     val mimeType = resolver.getType(source)?.takeIf { it.startsWith("image/") } ?: "image/*"
     val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
         ?: displayName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT)?.takeIf { it.matches(Regex("[a-z0-9]{1,5}")) }
         ?: "jpg"
-    val dir = File(context.cacheDir, FEEDBACK_CACHE_DIR)
-    if (!dir.isDirectory && !dir.mkdirs()) throw IOException(Wa2I18n.s.feedbackErrCreateCacheDir)
-    dir.listFiles()?.forEach { it.delete() }
     val out = File(dir, "wa2port_feedback_${System.currentTimeMillis()}.$ext")
     val input = resolver.openInputStream(source) ?: throw IOException(Wa2I18n.s.feedbackErrOpenImage)
     input.use { inp -> out.outputStream().use { inp.copyTo(it) } }
     return out to mimeType
 }
 
-/** Text-only feedback: `Intent.ACTION_SENDTO` with the encoded `mailto:` URI. Returns the status line. */
+/** Text-only feedback: `Intent.ACTION_SENDTO` with the encoded `mailto:` URI, fallback `ACTION_SEND` `message/rfc822` chooser. */
 private fun launchMailto(context: Context, mail: AgentFeedbackMail): Pair<String, Boolean> {
     val intent = Intent(Intent.ACTION_SENDTO, Uri.parse(mail.mailtoUri)).apply {
         if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -723,57 +855,100 @@ private fun launchMailto(context: Context, mail: AgentFeedbackMail): Pair<String
         context.startActivity(intent)
         Wa2I18n.s.feedbackOpenedEmail(mail.toEmail) to false
     } catch (_: ActivityNotFoundException) {
-        Wa2I18n.s.feedbackNoEmailApp to true
+        val fallback = Intent(Intent.ACTION_SEND).apply {
+            type = FeedbackEmailTargetResolver.RFC822_MIME
+            putExtra(Intent.EXTRA_EMAIL, arrayOf(mail.toEmail))
+            putExtra(Intent.EXTRA_SUBJECT, mail.subject)
+            putExtra(Intent.EXTRA_TEXT, mail.body)
+        }
+        val chooser = Intent.createChooser(fallback, Wa2I18n.s.feedbackShareChooserTitle).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(chooser)
+            Wa2I18n.s.feedbackOpenedShareSheet to false
+        } catch (_: ActivityNotFoundException) {
+            Wa2I18n.s.feedbackNoEmailApp to true
+        } catch (e: Exception) {
+            Wa2I18n.s.feedbackCannotOpenEmail(e.message ?: e.javaClass.simpleName) to true
+        }
     } catch (e: Exception) {
         Wa2I18n.s.feedbackCannotOpenEmail(e.message ?: e.javaClass.simpleName) to true
     }
 }
 
 /**
- * Feedback with an image. Android 15–17 / ColorOS reject `ACTION_SEND(image/any)` + a `mailto:`
- * selector (`MATCH_NO_TYPE`) or hijack it into the generic "分享1张图片" share sheet, so instead:
- * probe `mailto:` handlers (default app if it is a real client → Gmail → other handlers; system
- * resolvers filtered by [FeedbackEmailTargetResolver]), find each one's `ACTION_SEND` compose activity
- * (`image/any`, `any/any`, `message/rfc822`), grant read access to [contentUri] and start an explicit
- * component `ACTION_SEND` **without selector** so the compose screen opens directly. Only when no email
- * client accepts it does it fall back to a chooser. Returns the status line.
+ * Feedback with 1 attachment (`ACTION_SEND`) or 2+ attachments (`ACTION_SEND_MULTIPLE`).
+ * Probes `mailto:` handlers, resolves each package's matching compose activity using action-aware
+ * queries (`(pkg, action, mime)`), grants read permission on EVERY attachment URI, populates
+ * `ClipData` with ALL URIs, keeps `EXTRA_TEXT` as a plain `String`, and NEVER sets a `selector`.
+ * Falls back to a chooser only when no email client exposes a matching compose activity.
  */
-private fun launchImageMail(
+private fun launchAttachmentsMail(
     context: Context,
     mail: AgentFeedbackMail,
-    contentUri: Uri,
-    mimeType: String,
+    attachments: List<StagedFeedbackAttachment>,
 ): Pair<String, Boolean> {
+    if (attachments.isEmpty()) return launchMailto(context, mail)
+    val uris = attachments.map { it.contentUri }
+    val mimes = attachments.map { it.mimeType }
+    val isMultiple = attachments.size >= 2
+
     val pm = context.packageManager
     val mailtoProbe = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:"))
     val defaultMailto = pm.resolveDefaultActivity(mailtoProbe)
-    val mailtoActivities = pm.queryActivitiesSafe(mailtoProbe, PackageManager.MATCH_DEFAULT_ONLY)
+    val mailtoActivities = (
+        pm.queryActivitiesSafe(mailtoProbe, PackageManager.MATCH_DEFAULT_ONLY) +
+            pm.queryActivitiesSafe(mailtoProbe, 0)
+        ).distinct()
+
     val targets = FeedbackEmailTargetResolver.resolveComposeTargets(
         defaultMailto = defaultMailto,
         mailtoActivities = mailtoActivities,
-        attachmentMime = mimeType,
-    ) { pkg, mime ->
-        pm.queryActivitiesSafe(Intent(Intent.ACTION_SEND).setType(mime).setPackage(pkg), PackageManager.MATCH_DEFAULT_ONLY)
-            .ifEmpty { pm.queryActivitiesSafe(Intent(Intent.ACTION_SEND).setType(mime).setPackage(pkg), 0) }
+        attachmentMimes = mimes,
+    ) { pkg, action, mime ->
+        val probe = Intent(action).setType(mime).setPackage(pkg)
+        pm.queryActivitiesSafe(probe, PackageManager.MATCH_DEFAULT_ONLY)
+            .ifEmpty { pm.queryActivitiesSafe(probe, 0) }
     }
     for (target in targets) {
-        val spec = FeedbackEmailTargetResolver.buildAttachmentSendSpec(mail, target, contentUri.toString())
-        runCatching { context.grantUriPermission(target.packageName, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        val intent = spec.toIntent(contentUri).apply {
+        val spec = FeedbackEmailTargetResolver.buildAttachmentsSendSpec(mail, target, uris.map { it.toString() })
+        for (uri in uris) {
+            runCatching { context.grantUriPermission(target.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
+        val intent = spec.toIntent(uris).apply {
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (context.tryStart(intent)) {
-            return Wa2I18n.s.feedbackOpenedImageEmail(mail.toEmail) to false
+            val status = if (isMultiple || mail.logAttachmentName != null) {
+                Wa2I18n.s.feedbackOpenedAttachmentsEmail(mail.toEmail)
+            } else {
+                Wa2I18n.s.feedbackOpenedImageEmail(mail.toEmail)
+            }
+            return status to false
         }
     }
-    // Last resort: no email client exposes a visible ACTION_SEND compose activity.
-    val fallbackSend = Intent(Intent.ACTION_SEND).apply {
-        type = mimeType.ifBlank { FeedbackEmailTargetResolver.DEFAULT_IMAGE_MIME }
+
+    // Last resort: no email client exposes a visible compose activity for the required action/MIME.
+    val fallbackMime = if (isMultiple) {
+        FeedbackEmailTargetResolver.commonMimeType(mimes)
+    } else {
+        mimes.firstOrNull()?.ifBlank { FeedbackEmailTargetResolver.WILDCARD_MIME }
+            ?: FeedbackEmailTargetResolver.WILDCARD_MIME
+    }
+    val fallbackAction = if (isMultiple) Intent.ACTION_SEND_MULTIPLE else Intent.ACTION_SEND
+    val clipLabel = if (isMultiple) FeedbackEmailTargetResolver.MULTI_CLIP_LABEL else FeedbackEmailTargetResolver.CLIP_LABEL
+    val fallbackSend = Intent(fallbackAction).apply {
+        type = fallbackMime
         putExtra(Intent.EXTRA_EMAIL, arrayOf(mail.toEmail))
         putExtra(Intent.EXTRA_SUBJECT, mail.subject)
         putExtra(Intent.EXTRA_TEXT, mail.body)
-        putExtra(Intent.EXTRA_STREAM, contentUri)
-        clipData = ClipData.newRawUri(FeedbackEmailTargetResolver.CLIP_LABEL, contentUri)
+        if (isMultiple) {
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+        } else {
+            putExtra(Intent.EXTRA_STREAM, uris.first())
+        }
+        clipData = buildAttachmentsClipData(clipLabel, uris)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     val chooser = Intent.createChooser(fallbackSend, Wa2I18n.s.feedbackShareChooserTitle).apply {
@@ -790,8 +965,16 @@ private fun launchImageMail(
     }
 }
 
-/** Maps the pure [FeedbackSendIntentSpec] 1:1 onto an explicit `ACTION_SEND` (never a selector). */
-private fun FeedbackSendIntentSpec.toIntent(streamUri: Uri): Intent {
+private fun buildAttachmentsClipData(label: String, uris: List<Uri>): ClipData {
+    val clip = ClipData.newRawUri(label, uris[0])
+    for (i in 1 until uris.size) {
+        clip.addItem(ClipData.Item(uris[i]))
+    }
+    return clip
+}
+
+/** Maps the pure [FeedbackSendIntentSpec] 1:1 onto an explicit `ACTION_SEND` / `ACTION_SEND_MULTIPLE` (never a selector). */
+private fun FeedbackSendIntentSpec.toIntent(streamUris: List<Uri>): Intent {
     val intent = Intent(action)
     val explicitClass = className
     if (explicitClass != null) intent.component = ComponentName(packageName, explicitClass) else intent.setPackage(packageName)
@@ -799,8 +982,12 @@ private fun FeedbackSendIntentSpec.toIntent(streamUri: Uri): Intent {
     intent.putExtra(Intent.EXTRA_EMAIL, recipients.toTypedArray())
     intent.putExtra(Intent.EXTRA_SUBJECT, subject)
     intent.putExtra(Intent.EXTRA_TEXT, text)
-    intent.putExtra(Intent.EXTRA_STREAM, streamUri)
-    intent.clipData = ClipData.newRawUri(clipLabel, streamUri)
+    if (action == FeedbackEmailTargetResolver.ACTION_SEND_MULTIPLE) {
+        intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(streamUris))
+    } else {
+        intent.putExtra(Intent.EXTRA_STREAM, streamUris.first())
+    }
+    intent.clipData = buildAttachmentsClipData(clipLabel, streamUris)
     if (grantReadUriPermission) intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     // hasSelector is always false by contract.
     return intent

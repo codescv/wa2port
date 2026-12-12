@@ -17,8 +17,8 @@ android {
         applicationId = "com.wa2port.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 30
-        versionName = "1.4.21"
+        versionCode = 31
+        versionName = "1.4.22"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }

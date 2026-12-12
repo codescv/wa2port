@@ -27,7 +27,10 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.wa2port.android.BuildConfig
 import com.wa2port.android.data.OrientationMode
+import com.wa2port.android.diag.CrashLogRecorder
+import com.wa2port.core.diag.Wa2DiagLog
 import com.wa2port.android.game.AiBreakdownOverlay
 import com.wa2port.android.game.GameScreen
 import com.wa2port.android.ui.AssetSetupScreen
@@ -59,6 +62,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLogRecorder.install(applicationContext)
+        Wa2DiagLog.log("APP", "launch v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) sdk=${Build.VERSION.SDK_INT}")
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {

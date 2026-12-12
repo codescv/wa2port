@@ -1,5 +1,6 @@
 package com.wa2port.android.sync
 
+import com.wa2port.core.diag.Wa2DiagLog
 import com.wa2port.core.i18n.Wa2I18n
 import com.wa2port.core.sync.CloudSyncSchema
 import kotlinx.coroutines.CancellationException
@@ -686,6 +687,7 @@ class CloudSyncManager(
             return SyncResult(errors = listOf(err), syncedAtMs = clock.nowMs())
         }
 
+        Wa2DiagLog.log("SYNC", "start provider=${creds.activeProvider.name}")
         _uiState.update {
             it.copy(
                 isSyncing = true,
@@ -714,6 +716,11 @@ class CloudSyncManager(
             lastAutoSyncAtMs = clock.nowMs()
             val sanitizedErrors = result.errors.map { sanitizeError(it, creds.webDav.password) }
             val finalResult = if (sanitizedErrors == result.errors) result else result.copy(errors = sanitizedErrors)
+            Wa2DiagLog.log(
+                "SYNC",
+                "done provider=${creds.activeProvider.name} up=${finalResult.uploaded} down=${finalResult.downloaded} " +
+                    "conflicts=${finalResult.pendingConflicts.size} errors=${finalResult.errors.size}",
+            )
             _uiState.update {
                 it.copy(
                     isSyncing = false,
@@ -732,6 +739,7 @@ class CloudSyncManager(
             throw ce
         } catch (authErr: GDriveAuthException) {
             val msg = sanitizeError(authErr.message ?: Wa2I18n.s.syncErrSessionExpired, creds.webDav.password)
+            Wa2DiagLog.log("SYNC", "auth error provider=${creds.activeProvider.name}: $msg")
             if (authGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(
@@ -744,6 +752,7 @@ class CloudSyncManager(
             SyncResult(errors = listOf(msg), syncedAtMs = clock.nowMs())
         } catch (e: Exception) {
             val msg = sanitizeError(e.message ?: e.javaClass.simpleName, creds.webDav.password)
+            Wa2DiagLog.log("SYNC", "error provider=${creds.activeProvider.name}: $msg")
             if (authGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(

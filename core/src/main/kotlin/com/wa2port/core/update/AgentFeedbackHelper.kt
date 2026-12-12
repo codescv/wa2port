@@ -84,17 +84,18 @@ data class AgentFeedbackMail(
     val body: String,
     val mailtoUri: String,
     val attachmentName: String? = null,
+    val logAttachmentName: String? = null,
 )
 
 /**
- * Pure-JVM builder and validator for one-click Agent feedback emails (`wa2port: [v1.4.15] <title>`).
+ * Pure-JVM builder and validator for one-click Agent feedback emails (`wa2port: [v1.4.22] <title>`).
  *
  * The recipient address is configured exclusively on-device by the user (default `""`) and never
  * hardcoded in source or resources.
  */
 object AgentFeedbackHelper {
     const val APP_ALIAS = "wa2port"
-    const val DEFAULT_APP_VERSION = "1.4.15"
+    const val DEFAULT_APP_VERSION = "1.4.22"
     const val PLACEHOLDER_EMAIL = "agent@example.com"
     const val PREFS_NAME = "wa2port_agent_feedback"
     const val PREF_KEY_EMAIL = "agent_feedback_email"
@@ -204,7 +205,7 @@ object AgentFeedbackHelper {
     }
 
     /**
-     * Builds the Vibe Coding dispatcher subject: **`wa2port: [v1.4.15] <title>`**. The summary is
+     * Builds the Vibe Coding dispatcher subject: **`wa2port: [v1.4.22] <title>`**. The summary is
      * [title] when non-blank, else [summaryOverride], else the first non-blank line of [feedbackText].
      */
     fun buildSubject(
@@ -230,10 +231,12 @@ object AgentFeedbackHelper {
         gameContext: FeedbackGameContext? = null,
         title: String = "",
         attachmentName: String? = null,
+        logAttachmentName: String? = null,
     ): String {
         val v = normalizeVersion(version)
         val normalizedTitle = normalizeTitle(title)
         val normalizedAttachment = normalizeAttachmentName(attachmentName)
+        val normalizedLogAttachment = normalizeAttachmentName(logAttachmentName)
         val normalizedFeedback = feedbackText.replace("\r\n", "\n").replace('\r', '\n').trim()
         return buildString {
             if (normalizedTitle.isNotEmpty()) {
@@ -251,6 +254,9 @@ object AgentFeedbackHelper {
             }
             normalizedAttachment?.let {
                 append("Attachment: ").append(it).append('\n')
+            }
+            normalizedLogAttachment?.let {
+                append("Diagnostic Log: ").append(it).append('\n')
             }
             if (gameContext != null && gameContext.scene.isNotBlank()) {
                 val sceneDisplay = gameContext.sceneTitle?.takeIf { it.isNotBlank() } ?: gameContext.scene
@@ -309,6 +315,7 @@ object AgentFeedbackHelper {
         gameContext: FeedbackGameContext? = null,
         title: String = "",
         attachmentName: String? = null,
+        logAttachmentName: String? = null,
     ): AgentFeedbackMail {
         val err = validateEmail(email)
         require(err == null) { err!! }
@@ -326,6 +333,7 @@ object AgentFeedbackHelper {
             gameContext = gameContext,
             title = title,
             attachmentName = attachmentName,
+            logAttachmentName = logAttachmentName,
         )
         val uri = buildMailtoUri(cleanEmail, subject, body)
         return AgentFeedbackMail(
@@ -334,6 +342,7 @@ object AgentFeedbackHelper {
             body = body,
             mailtoUri = uri,
             attachmentName = normalizeAttachmentName(attachmentName),
+            logAttachmentName = normalizeAttachmentName(logAttachmentName),
         )
     }
 

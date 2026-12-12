@@ -25,7 +25,7 @@ class AgentFeedbackHelperTest {
     @Test
     fun defaultVersionAndConstantsMatchReleaseSpec() {
         assertEquals("wa2port", AgentFeedbackHelper.APP_ALIAS)
-        assertEquals("1.4.15", AgentFeedbackHelper.DEFAULT_APP_VERSION)
+        assertEquals("1.4.22", AgentFeedbackHelper.DEFAULT_APP_VERSION)
         assertEquals("agent@example.com", AgentFeedbackHelper.PLACEHOLDER_EMAIL)
     }
 
@@ -87,7 +87,7 @@ class AgentFeedbackHelperTest {
     @Test
     fun buildsVibeCodingSubjectWithVersionPrefix() {
         assertEquals(
-            "wa2port: [v1.4.15] 双语模式下第四行标点优化",
+            "wa2port: [v1.4.22] 双语模式下第四行标点优化",
             AgentFeedbackHelper.buildSubject("  \n  双语模式下第四行标点优化\n详细复现步骤…  "),
         )
         assertEquals(
@@ -95,13 +95,13 @@ class AgentFeedbackHelperTest {
             AgentFeedbackHelper.buildSubject("Body line", summaryOverride = "  Custom   summary ", version = "v1.4.5"),
         )
         assertEquals(
-            "wa2port: [v1.4.15] App Feedback",
+            "wa2port: [v1.4.22] App Feedback",
             AgentFeedbackHelper.buildSubject("   ", version = "0.0.0"),
         )
         val longLine = "あ".repeat(100)
         val subject = AgentFeedbackHelper.buildSubject(longLine)
-        assertTrue(subject.startsWith("wa2port: [v1.4.15] "))
-        val summaryPart = subject.removePrefix("wa2port: [v1.4.15] ")
+        assertTrue(subject.startsWith("wa2port: [v1.4.22] "))
+        val summaryPart = subject.removePrefix("wa2port: [v1.4.22] ")
         assertEquals(AgentFeedbackHelper.MAX_SUMMARY_CHARS, summaryPart.length)
         assertTrue(summaryPart.endsWith("…"))
     }
@@ -226,27 +226,27 @@ class AgentFeedbackHelperTest {
     @Test
     fun titleTakesPrecedenceForSubjectAndFallsBackToFirstDescriptionLine() {
         assertEquals(
-            "wa2port: [v1.4.15] 回想模式 语音重叠",
+            "wa2port: [v1.4.22] 回想模式 语音重叠",
             AgentFeedbackHelper.buildSubject(
                 feedbackText = "第一行描述\n第二行",
                 title = "  回想模式\n语音重叠  ",
             ),
         )
         assertEquals(
-            "wa2port: [v1.4.15] Title wins",
+            "wa2port: [v1.4.22] Title wins",
             AgentFeedbackHelper.buildSubject("desc", summaryOverride = "override", title = "Title wins"),
         )
         // Blank title → summaryOverride → first non-blank description line (backward compatible).
         assertEquals(
-            "wa2port: [v1.4.15] override",
+            "wa2port: [v1.4.22] override",
             AgentFeedbackHelper.buildSubject("desc", summaryOverride = "override", title = "   "),
         )
         assertEquals(
-            "wa2port: [v1.4.15] 第一行描述",
+            "wa2port: [v1.4.22] 第一行描述",
             AgentFeedbackHelper.buildSubject(feedbackText = "\n  第一行描述  \n第二行", title = ""),
         )
         assertEquals(
-            "wa2port: [v1.4.15] App Feedback",
+            "wa2port: [v1.4.22] App Feedback",
             AgentFeedbackHelper.buildSubject(feedbackText = "  ", title = " \t "),
         )
     }
@@ -312,10 +312,24 @@ class AgentFeedbackHelperTest {
 
         // Text-only feedback (no title, no image) stays backward compatible.
         val plain = AgentFeedbackHelper.prepareMail(email = "agent@example.com", feedbackText = "首行摘要\n更多")
-        assertEquals("wa2port: [v1.4.15] 首行摘要", plain.subject)
+        assertEquals("wa2port: [v1.4.22] 首行摘要", plain.subject)
         assertNull(plain.attachmentName)
+        assertNull(plain.logAttachmentName)
         assertFalse(plain.body.contains("Attachment:"))
+        assertFalse(plain.body.contains("Diagnostic Log:"))
         assertFalse(plain.body.contains("Title:"))
+
+        // Diagnostic log + image attachment metadata both appear cleanly in the body.
+        val withLog = AgentFeedbackHelper.prepareMail(
+            email = "agent@example.com",
+            feedbackText = "Audio crackle",
+            version = "1.4.22",
+            attachmentName = "shot.png",
+            logAttachmentName = "wa2port-android-diag-20261212-090000.txt",
+        )
+        assertEquals("wa2port-android-diag-20261212-090000.txt", withLog.logAttachmentName)
+        assertTrue(withLog.body.contains("Attachment: shot.png"))
+        assertTrue(withLog.body.contains("Diagnostic Log: wa2port-android-diag-20261212-090000.txt"))
     }
 
     private fun percentDecodeOnly(encoded: String): String =

@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.wa2port.android.ui.LocalAppStrings
+import com.wa2port.core.diag.Wa2DiagLog
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
@@ -209,7 +210,10 @@ fun AsfMoviePlayer(
     LaunchedEffect(file) {
         val dec = withContext(Dispatchers.IO) {
             runCatching { NativeMovieDecoder.open(file.absolutePath) }
-                .onFailure { Log.w(TAG, "cannot play ${file.name}", it) }
+                .onFailure {
+                    Log.w(TAG, "cannot play ${file.name}", it)
+                    Wa2DiagLog.log("MOVIE", "open failed ${file.name}: ${it.javaClass.simpleName}: ${it.message}")
+                }
                 .getOrNull()
         }
         if (dec == null) {
@@ -231,6 +235,7 @@ fun AsfMoviePlayer(
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException) throw t
             Log.w(TAG, "playback of ${file.name} failed", t)
+            Wa2DiagLog.log("MOVIE", "playback failed ${file.name}: ${t.javaClass.simpleName}: ${t.message}")
             complete()
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { dec.close() }
@@ -288,6 +293,7 @@ private suspend fun audioLoop(dec: NativeMovieDecoder, clock: MovieClock) = coro
             .build()
     } catch (t: Throwable) {
         Log.w(TAG, "AudioTrack unavailable; playing without sound", t)
+        Wa2DiagLog.log("MOVIE", "AudioTrack unavailable: ${t.javaClass.simpleName}: ${t.message}")
         null
     }
     if (track == null) {

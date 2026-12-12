@@ -491,20 +491,25 @@ interface Wa2Strings {
     val feedbackChangeImage: String
     val feedbackNoImagePicker: String
     val feedbackSceneContextLabel: String
+    val feedbackIncludeLogsLabel: String
+    val feedbackIncludeLogsHint: String
     val feedbackAttachOn: String
     val feedbackAttachOff: String
     val feedbackReplayTag: String
     fun feedbackSubjectPreview(subject: String): String
     val feedbackPreparingBtn: String
     val feedbackSendWithImageBtn: String
+    val feedbackSendWithAttachmentsBtn: String
     val feedbackSendBtn: String
     val feedbackErrEnterContent: String
     fun feedbackErrShareImage(detail: String): String
     fun feedbackErrReadImage(detail: String): String
+    fun feedbackErrWriteLog(detail: String): String
     val feedbackErrCreateCacheDir: String
     val feedbackErrOpenImage: String
     fun feedbackOpenedEmail(to: String): String
     fun feedbackOpenedImageEmail(to: String): String
+    fun feedbackOpenedAttachmentsEmail(to: String): String
     val feedbackNoEmailApp: String
     fun feedbackCannotOpenEmail(detail: String): String
     val feedbackShareChooserTitle: String

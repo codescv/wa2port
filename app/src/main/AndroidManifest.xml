@@ -11,12 +11,19 @@
             <action android:name="android.intent.action.SENDTO" />
             <data android:scheme="mailto" />
         </intent>
-        <!-- Agent feedback with an attached image (ACTION_SEND + EXTRA_STREAM). -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="mailto" />
+        </intent>
+        <!-- Agent feedback with attachments (ACTION_SEND / ACTION_SEND_MULTIPLE + EXTRA_STREAM). -->
         <intent>
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="image/*" />
         </intent>
-        <!-- Email clients' explicit ACTION_SEND compose activities (any/any, rfc822) for direct image feedback. -->
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/plain" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="*/*" />
@@ -25,6 +32,19 @@
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="message/rfc822" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="text/plain" />
+        </intent>
+        <package android:name="com.google.android.gm" />
     </queries>
 
     <application

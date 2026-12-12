@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.wa2port.core.archive.FileSlice
 import com.wa2port.core.archive.Wa2Assets
+import com.wa2port.core.diag.Wa2DiagLog
 import com.wa2port.core.engine.EngineEvent
 import com.wa2port.core.engine.SE_ONESHOT_CHANNEL
 import com.wa2port.core.engine.VoiceRef
@@ -214,6 +215,7 @@ class AudioEngine(context: Context, private val assets: Wa2Assets) {
     private fun createPlayer(group: String, name: String): MediaPlayer? {
         val slice: FileSlice = assets.audio(group, name) ?: run {
             Log.w(TAG, "missing audio $group/$name")
+            Wa2DiagLog.log("AUDIO", "missing $group/$name")
             return null
         }
         val mp = MediaPlayer()
@@ -230,6 +232,7 @@ class AudioEngine(context: Context, private val assets: Wa2Assets) {
             mp
         } catch (e: Exception) {
             Log.w(TAG, "cannot play $group/$name", e)
+            Wa2DiagLog.log("AUDIO", "play failed $group/$name: ${e.javaClass.simpleName}: ${e.message}")
             mp.release()
             null
         }
