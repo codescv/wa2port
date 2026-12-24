@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import com.wa2port.android.bridge.AudioSink
 import com.wa2port.android.bridge.RenderBackend
 import com.wa2port.android.bridge.StageHandle
+import com.wa2port.android.data.AtomicFileWriter
 import com.wa2port.android.data.SaveStore
 import com.wa2port.android.data.Settings
 import com.wa2port.core.diag.Wa2DiagLog
@@ -19,6 +20,7 @@ import com.wa2port.core.engine.SkipMode
 import com.wa2port.core.engine.StageState
 import com.wa2port.core.engine.Wa2Engine
 import com.wa2port.core.i18n.Wa2I18n
+import com.wa2port.core.sync.SystemDataMerger
 import com.wa2port.core.text.TextLang
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -469,21 +471,46 @@ class GameSession(
 
     suspend fun persistSystem() = writeSystem(engine.system.toJson())
 
-    private fun persistSystemBlocking() {
-        runCatching { systemFile.writeText(engine.system.toJson()) }
+    /**
+     * Synchronously union-merges in-memory [engine.system] with any newer on-disk `system.json`
+     * (e.g. recently downloaded by cloud sync) and writes it atomically.
+     * Safe to invoke from [dispose] or an `onBeforeSync` flush hook without risking clobbering
+     * cloud-merged flags/read-lines or leaving a torn file on crash.
+     */
+    internal fun persistSystemBlocking() {
+        runCatching { mergeAndWriteSystemSync(systemFile, engine.system.toJson()) }
     }
 
     private suspend fun writeSystem(json: String) = withContext(Dispatchers.IO) {
-        runCatching {
-            val tmp = File(systemFile.parentFile, systemFile.name + ".tmp")
-            tmp.writeText(json)
-            tmp.renameTo(systemFile)
-        }
+        runCatching { mergeAndWriteSystemSync(systemFile, json) }
     }
 
     companion object {
         const val MAX_PAGE_LINES = 24
         /** How long a 「撤销 Undo」 offer stays on screen. */
         const val UNDO_WINDOW_MS = 4000L
+
+        /**
+         * Atomically union-merges [inMemoryJson] with the current on-disk [systemFile] (when
+         * present and valid JSON) under [AtomicFileWriter.withFileLock] and writes the merged
+         * payload back atomically. Returns the written JSON string.
+         */
+        internal fun mergeAndWriteSystemSync(systemFile: File, inMemoryJson: String): String =
+            AtomicFileWriter.withFileLock(systemFile) {
+                val diskText = if (systemFile.isFile) {
+                    runCatching { systemFile.readText(Charsets.UTF_8) }.getOrNull()
+                } else {
+                    null
+                }
+                val merged = if (diskText != null) {
+                    SystemDataMerger.mergeJson(inMemoryJson, diskText) ?: inMemoryJson
+                } else {
+                    inMemoryJson
+                }
+                if (diskText == null || merged != diskText) {
+                    AtomicFileWriter.writeBytesLocked(systemFile, merged.toByteArray(Charsets.UTF_8))
+                }
+                merged
+            }
     }
 }

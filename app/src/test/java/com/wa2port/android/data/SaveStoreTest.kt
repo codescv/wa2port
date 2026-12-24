@@ -143,4 +143,79 @@ class SaveStoreTest {
         assertEquals(DisplayLang.BOTH, DisplayLang.JP.toggleJpBoth())
         assertEquals(DisplayLang.BOTH, DisplayLang.CN.toggleJpBoth())
     }
+
+    @Test
+    fun atomicWriteNeverExposesMissingOrCorruptTargetUnderConcurrentWriters() {
+        val target = File(dir, "slot_01.json")
+        val initialPayload = data(1L, "1001").toJson()
+        AtomicFileWriter.writeText(target, initialPayload)
+
+        val threadCount = 8
+        val iterations = 40
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val missingTargetCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val stopReader = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        // Concurrent reader asserts target never disappears (no pre-delete before rename) and is always valid JSON.
+        val reader = Thread {
+            while (!stopReader.get()) {
+                if (!target.exists()) {
+                    missingTargetCount.incrementAndGet()
+                    continue
+                }
+                val text = runCatching { target.readText(Charsets.UTF_8) }.getOrNull()
+                if (text == null || runCatching { SaveData.fromJson(text) }.isFailure) {
+                    errors.add(AssertionError("Observed torn/corrupt target content: ${text?.take(80)}"))
+                }
+            }
+        }.apply { start() }
+
+        val startLatch = java.util.concurrent.CountDownLatch(1)
+        val writers = (0 until threadCount).map { worker ->
+            Thread {
+                startLatch.await()
+                for (i in 0 until iterations) {
+                    runCatching {
+                        val payload = data(1000L + worker * 100L + i, "10%02d".format(worker)).toJson()
+                        AtomicFileWriter.writeText(target, payload)
+                    }.onFailure { errors.add(it) }
+                }
+            }.apply { start() }
+        }
+        startLatch.countDown()
+        writers.forEach { it.join() }
+        stopReader.set(true)
+        reader.join()
+
+        assertEquals(0, missingTargetCount.get(), "Atomic write must never pre-delete target before rename")
+        assertTrue(errors.isEmpty(), "Concurrent atomic writes must never fail or corrupt target: $errors")
+        val finalSave = SaveData.fromJson(target.readText(Charsets.UTF_8))
+        assertTrue(finalSave.timestamp >= 1000L)
+        val strayTmps = dir.listFiles().orEmpty().filter { it.name.endsWith(".tmp") }
+        assertTrue(strayTmps.isEmpty(), "No temporary files may remain after writes: $strayTmps")
+    }
+
+    @Test
+    fun concurrentSaveStoreWritesToSameSlotNeverFailOrLeaveStrayTmpFiles() = runBlocking {
+        val store = SaveStore(dir)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val threads = (0 until 6).map { worker ->
+            Thread {
+                runBlocking {
+                    for (i in 0 until 20) {
+                        runCatching {
+                            assertTrue(store.write(1, data(10_000L + worker * 100L + i, "20%02d".format(worker))))
+                        }.onFailure { errors.add(it) }
+                    }
+                }
+            }.apply { start() }
+        }
+        threads.forEach { it.join() }
+
+        assertTrue(errors.isEmpty(), "Concurrent SaveStore.write must not race on shared .tmp: $errors")
+        val readBack = store.read(1)
+        assertTrue(readBack != null && readBack.timestamp >= 10_000L)
+        val strayTmps = dir.listFiles().orEmpty().filter { it.name.endsWith(".tmp") }
+        assertTrue(strayTmps.isEmpty(), "No temporary files may remain: $strayTmps")
+    }
 }

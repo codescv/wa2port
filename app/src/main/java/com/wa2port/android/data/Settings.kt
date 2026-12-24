@@ -145,9 +145,7 @@ class SettingsStore(private val file: File) {
 
     fun save(settings: Settings) {
         runCatching {
-            val tmp = File(file.parentFile, file.name + ".tmp")
-            tmp.writeText(json.encodeToString(Settings.serializer(), settings))
-            tmp.renameTo(file)
+            AtomicFileWriter.writeText(file, json.encodeToString(Settings.serializer(), settings))
         }
     }
 }

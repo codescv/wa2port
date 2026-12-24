@@ -35,6 +35,7 @@ class CloudSyncManager(
     private val filesDir: File,
     private val scope: CoroutineScope,
     private val defaultClientId: String = "",
+    private val onBeforeSync: suspend () -> Unit = {},
     private val onLocalDataUpdated: (systemChanged: Boolean, savesChanged: Boolean) -> Unit = { _, _ -> },
     private val clock: SyncClock = SyncClock.SYSTEM,
     private val tokenEndpoint: String = DEFAULT_OAUTH_TOKEN_ENDPOINT,
@@ -84,6 +85,37 @@ class CloudSyncManager(
 
     @Volatile
     private var cachedTokenProvider: OAuthTokenProvider? = null
+
+    private data class WebDavClientKey(
+        val baseUrl: String,
+        val username: String,
+        val password: String,
+    )
+
+    private val webDavClientLock = Any()
+    private var cachedWebDavClientKey: WebDavClientKey? = null
+    private var cachedWebDavClient: WebDavApi? = null
+
+    private fun invalidateCachedWebDavClient() {
+        synchronized(webDavClientLock) {
+            cachedWebDavClientKey = null
+            cachedWebDavClient = null
+        }
+    }
+
+    private fun getOrCreateWebDavClient(normalizedUrl: String, username: String, password: String): WebDavApi {
+        val key = WebDavClientKey(normalizedUrl, username, password)
+        synchronized(webDavClientLock) {
+            val existing = cachedWebDavClient
+            if (existing != null && cachedWebDavClientKey == key) {
+                return existing
+            }
+            val created = webDavApiFactory(normalizedUrl, username, password)
+            cachedWebDavClientKey = key
+            cachedWebDavClient = created
+            return created
+        }
+    }
 
     @Volatile
     private var lastAutoSyncAtMs: Long = 0L
@@ -226,6 +258,10 @@ class CloudSyncManager(
 
         val endpointChanged = !sameEndpoint
         val resetBaseline = endpointChanged || !current.webDav.connected
+        synchronized(webDavClientLock) {
+            cachedWebDavClientKey = WebDavClientKey(normalizedUrl, trimmedUser, effectivePassword)
+            cachedWebDavClient = client
+        }
 
         withContext(Dispatchers.IO) {
             if (resetBaseline) {
@@ -275,6 +311,7 @@ class CloudSyncManager(
             s
         }
         runningSync?.cancel()
+        invalidateCachedWebDavClient()
         withContext(Dispatchers.IO) {
             runCatching { secretStore.clearWebDavPasswordAndDisconnect() }
             runCatching { webDavBaselineFile.delete() }
@@ -697,6 +734,10 @@ class CloudSyncManager(
         }
 
         return try {
+            runCatching { onBeforeSync() }
+            if (authGeneration.get() != gen) {
+                return SyncResult(syncedAtMs = clock.nowMs())
+            }
             val engine = buildEngineForActiveProvider(creds, gen)
             val result = withContext(Dispatchers.IO) {
                 engine.syncAll(
@@ -785,7 +826,7 @@ class CloudSyncManager(
                 val wd = creds.webDav
                 val normalizedUrl = WebDavDriveClient.normalizeBaseUrl(wd.serverUrl)
                 CloudSyncEngine(
-                    driveApi = webDavApiFactory(normalizedUrl, wd.username, wd.password),
+                    driveApi = getOrCreateWebDavClient(normalizedUrl, wd.username, wd.password),
                     filesDir = filesDir,
                     clock = clock,
                     shouldPersistBaseline = { authGeneration.get() == generation },

@@ -1,5 +1,6 @@
 package com.wa2port.android.sync
 
+import com.wa2port.android.data.AtomicFileWriter
 import com.wa2port.core.i18n.Wa2I18n
 import com.wa2port.core.i18n.Wa2Strings
 import com.wa2port.core.sync.CloudSyncSchema
@@ -72,6 +73,7 @@ data class SyncBaselineState(
     val username: String? = null,
     val rootFolderId: String? = null,
     val savesFolderId: String? = null,
+    val etagMatchesContentMd5: Boolean? = null,
     val entries: Map<String, SyncBaselineEntry> = emptyMap(),
 )
 
@@ -168,6 +170,7 @@ data class SyncConflict(
     val remoteFileId: String?,
     val remoteModifiedMs: Long,
     val parentFolderId: String,
+    val remoteToken: String? = remote.md5,
 ) {
     val id: String get() = relativePath
     val displayLabel: String get() = CloudSyncSchema.displayLabelForPath(relativePath)
@@ -289,14 +292,5 @@ internal fun redactSecrets(input: String): String {
 }
 
 internal fun writeFileAtomic(target: File, bytes: ByteArray) {
-    target.parentFile?.mkdirs()
-    val tmp = File(target.parentFile, "${target.name}.tmp")
-    tmp.writeBytes(bytes)
-    if (!tmp.renameTo(target)) {
-        target.delete()
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(bytes)
-            tmp.delete()
-        }
-    }
+    AtomicFileWriter.writeBytes(target, bytes)
 }

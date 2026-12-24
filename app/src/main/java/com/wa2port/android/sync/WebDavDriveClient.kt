@@ -33,6 +33,15 @@ import javax.xml.parsers.ParserConfigurationException
 /** Extended [DriveApi] for WebDAV backends adding an explicit connection / credential probe. */
 interface WebDavApi : DriveApi {
     suspend fun testConnection()
+
+    /**
+     * Learned server ETag-vs-MD5 trust state (`true` = 32-hex ETags match content MD5,
+     * `false` = 32-hex metadata ETags, `null` = unknown). Persisted across restarts in
+     * `sync_state_webdav.json` (matching iOS `WebDavETagMd5Trust`).
+     */
+    var etagMatchesContentMd5State: Boolean?
+        get() = null
+        set(_) {}
 }
 
 /**
@@ -173,10 +182,10 @@ class WebDavDriveClient(
         }
 
         /**
-         * Extracts a lowercase 32-hex MD5 from a WebDAV/HTTP ETag (`"abc..."` or `W/"abc..."`).
-         * Returns `null` if the ETag is absent or not a 32-hex MD5 string (e.g. multipart/custom ETags).
+         * Normalizes a raw HTTP/WebDAV ETag into a stable opaque token (trimming whitespace,
+         * weak `W/` prefix, and surrounding quotes). Returns `null` when absent/empty.
          */
-        internal fun parseMd5FromEtag(rawEtag: String?): String? {
+        internal fun normalizeEtagToken(rawEtag: String?): String? {
             if (rawEtag.isNullOrBlank()) return null
             var cleaned = rawEtag.trim()
             if (cleaned.startsWith("W/", ignoreCase = true)) {
@@ -185,6 +194,15 @@ class WebDavDriveClient(
             if (cleaned.length >= 2 && cleaned.startsWith("\"") && cleaned.endsWith("\"")) {
                 cleaned = cleaned.substring(1, cleaned.length - 1).trim()
             }
+            return cleaned.takeIf { it.isNotEmpty() }
+        }
+
+        /**
+         * Extracts a lowercase 32-hex MD5 from a WebDAV/HTTP ETag (`"abc..."` or `W/"abc..."`).
+         * Returns `null` if the ETag is absent or not a 32-hex MD5 string (e.g. multipart/custom ETags).
+         */
+        internal fun parseMd5FromEtag(rawEtag: String?): String? {
+            val cleaned = normalizeEtagToken(rawEtag) ?: return null
             return if (MD5_HEX_REGEX.matches(cleaned)) cleaned.lowercase(Locale.ROOT) else null
         }
 
@@ -282,6 +300,7 @@ class WebDavDriveClient(
                 var size = 0L
                 var modifiedMs = 0L
                 var md5: String? = null
+                var rawEtagToken: String? = null
                 var contentType: String? = null
 
                 val propstats = findDirectChildrenByLocalName(respEl, "propstat")
@@ -309,7 +328,10 @@ class WebDavDriveClient(
                                     if (parsed > 0L) modifiedMs = parsed
                                 }
                                 "getetag" -> {
-                                    parseMd5FromEtag(child.textContent)?.let { md5 = it }
+                                    normalizeEtagToken(child.textContent)?.let { token ->
+                                        rawEtagToken = token
+                                        parseMd5FromEtag(token)?.let { md5 = it }
+                                    }
                                 }
                                 "getcontenttype" -> {
                                     child.textContent?.trim()?.takeIf { it.isNotEmpty() }?.let {
@@ -336,6 +358,7 @@ class WebDavDriveClient(
                     modifiedTimeMs = modifiedMs,
                     size = if (isFolder) 0L else size,
                     parents = if (cleanFolderId.isEmpty()) emptyList() else listOf(cleanFolderId),
+                    remoteEtag = if (isFolder) null else rawEtagToken,
                 )
             }
             return children
@@ -469,6 +492,22 @@ class WebDavDriveClient(
      */
     private val etagMatchesContentMd5 = AtomicReference<Boolean?>(null)
 
+    override var etagMatchesContentMd5State: Boolean?
+        get() = etagMatchesContentMd5.get()
+        set(value) {
+            if (value == null) {
+                etagMatchesContentMd5.set(null)
+            } else if (value == false) {
+                // Mismatch (false) always wins over a stale optimistic true.
+                etagMatchesContentMd5.set(false)
+            } else {
+                etagMatchesContentMd5.compareAndSet(null, true)
+            }
+        }
+
+    internal val learnedEtagMatchesContentMd5: Boolean?
+        get() = etagMatchesContentMd5.get()
+
     private fun observeServerEtag(rawEtag: String?, contentBytes: ByteArray) {
         val etagHex = parseMd5FromEtag(rawEtag) ?: return
         val contentMd5 = md5Hex(contentBytes)
@@ -600,9 +639,12 @@ class WebDavDriveClient(
             throw mapHttpError(resp.code, resp.bodyBytes)
         }
 
-        // Always report true content MD5 (never an unverified server ETag like Nextcloud's metadata hash),
-        // while learning whether this server's 32-hex ETag matches content MD5.
+        // Learn whether this server's 32-hex ETag matches true content MD5 while preserving the
+        // actual server ETag in [DriveFile.remoteEtag] so future syncs can fast-skip unchanged
+        // files without redundant GETs on both true-MD5 (sync-dav/R2) and metadata-ETag
+        // (Nextcloud/ownCloud) or multipart-ETag servers.
         observeServerEtag(resp.etag, content)
+        val serverEtagToken = normalizeEtagToken(resp.etag)
         val resolvedMd5 = md5Hex(content)
         val resolvedModifiedMs = parseWebDavTimestampMs(resp.lastModified)
             .takeIf { it > 0L }
@@ -617,6 +659,7 @@ class WebDavDriveClient(
             modifiedTimeMs = resolvedModifiedMs,
             size = content.size.toLong(),
             parents = if (cleanParent.isEmpty()) emptyList() else listOf(cleanParent),
+            remoteEtag = serverEtagToken,
         )
     }
 

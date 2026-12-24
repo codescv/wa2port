@@ -80,19 +80,23 @@ class SaveStore(private val dir: File) {
     suspend fun write(slot: Int, data: SaveData): Boolean = withContext(Dispatchers.IO) {
         if (slot >= 0 && isLocked(slot)) return@withContext false
         val f = file(slot)
-        if (slot == QUICK_SLOT) {
-            // Keep the previous quick save so 「撤销 Undo」 can bring it back.
-            if (f.isFile) runCatching { f.copyTo(quickPrevFile, overwrite = true) } else quickPrevFile.delete()
+        AtomicFileWriter.withFileLock(f) {
+            if (slot >= 0 && isLocked(slot)) return@withFileLock false
+            if (slot == QUICK_SLOT) {
+                // Keep the previous quick save so 「撤销 Undo」 can bring it back.
+                if (f.isFile) {
+                    runCatching { AtomicFileWriter.writeBytes(quickPrevFile, f.readBytes()) }
+                } else {
+                    quickPrevFile.delete()
+                }
+            }
+            AtomicFileWriter.writeBytesLocked(f, data.toJson().toByteArray(Charsets.UTF_8))
+            true
         }
-        writeAtomic(f, data.toJson())
-        true
     }
 
     private fun writeAtomic(f: File, text: String) {
-        val tmp = File(dir, f.name + ".tmp")
-        tmp.writeText(text)
-        f.delete()
-        tmp.renameTo(f)
+        AtomicFileWriter.writeText(f, text)
     }
 
     suspend fun read(slot: Int): SaveData? = withContext(Dispatchers.IO) {
@@ -101,7 +105,11 @@ class SaveStore(private val dir: File) {
 
     suspend fun delete(slot: Int): Boolean = withContext(Dispatchers.IO) {
         if (slot >= 0 && isLocked(slot)) return@withContext false
-        file(slot).delete()
+        val f = file(slot)
+        AtomicFileWriter.withFileLock(f) {
+            if (slot >= 0 && isLocked(slot)) return@withFileLock false
+            f.delete()
+        }
     }
 
     /**
@@ -111,15 +119,21 @@ class SaveStore(private val dir: File) {
     suspend fun restoreQuickPrev(): SaveData? = withContext(Dispatchers.IO) {
         val prev = quickPrevFile
         val quick = file(QUICK_SLOT)
-        if (!prev.isFile) {
-            quick.delete()
-            return@withContext null
+        AtomicFileWriter.withFileLock(quick) {
+            if (!prev.isFile) {
+                quick.delete()
+                return@withFileLock null
+            }
+            val text = runCatching { prev.readText() }.getOrNull()
+            val data = text?.let { runCatching { SaveData.fromJson(it) }.getOrNull() }
+            if (text != null && data != null) {
+                AtomicFileWriter.writeBytesLocked(quick, text.toByteArray(Charsets.UTF_8))
+            } else {
+                quick.delete()
+            }
+            prev.delete()
+            data
         }
-        val text = runCatching { prev.readText() }.getOrNull()
-        val data = text?.let { runCatching { SaveData.fromJson(it) }.getOrNull() }
-        if (text != null && data != null) writeAtomic(quick, text) else quick.delete()
-        prev.delete()
-        data
     }
 
     /** Metadata of [slot], or null when it is empty / unreadable. */

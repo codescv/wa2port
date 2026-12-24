@@ -38,6 +38,7 @@ class MockWebDavServer(
         STRONG_MD5,
         WEAK_UPPERCASE_MD5,
         NON_MD5_MULTIPART,
+        METADATA_32HEX,
         NONE,
     }
 
@@ -66,6 +67,7 @@ class MockWebDavServer(
         val bytes: ByteArray,
         val contentType: String,
         val modifiedAtMs: Long,
+        val metadataTag: String? = null,
     )
 
     private val serverSocket = ServerSocket(0, 32, InetAddress.getLoopbackAddress())
@@ -78,6 +80,7 @@ class MockWebDavServer(
     val collections = linkedSetOf("")
     val files = linkedMapOf<String, StoredObject>()
     val requests = CopyOnWriteArrayList<RecordedRequest>()
+    private var metadataSeq = 0L
 
     @Volatile
     var forceStatus: Int? = null
@@ -168,7 +171,12 @@ class MockWebDavServer(
             cur = if (cur.isEmpty()) parts[i] else "$cur/${parts[i]}"
             collections.add(cur)
         }
-        files[clean] = StoredObject(content.copyOf(), contentType, modifiedAtMs)
+        files[clean] = StoredObject(
+            bytes = content.copyOf(),
+            contentType = contentType,
+            modifiedAtMs = modifiedAtMs,
+            metadataTag = md5Hex("meta|$clean|${++metadataSeq}".toByteArray(Charsets.UTF_8)),
+        )
     }
 
     @Synchronized
@@ -266,7 +274,7 @@ class MockWebDavServer(
         }
 
         fun appendFileResponse(path: String, obj: StoredObject) {
-            val etag = formatEtag(obj.bytes)
+            val etag = formatEtag(obj)
             xml.append("""<${pfx}response>""")
             xml.append("""<${pfx}href>${xmlEscape(formatHref(path, isDir = false, isSelf = false))}</${pfx}href>""")
             xml.append("""<${pfx}propstat><${pfx}prop>""")
@@ -328,7 +336,7 @@ class MockWebDavServer(
     private fun handleGet(relPath: String): MockResponse {
         val obj = files[relPath] ?: return MockResponse(404, "Not Found".toByteArray(Charsets.UTF_8), "text/plain")
         val hdrs = linkedMapOf<String, String>()
-        formatEtag(obj.bytes)?.let { hdrs["ETag"] = it }
+        formatEtag(obj)?.let { hdrs["ETag"] = it }
         hdrs["Last-Modified"] = formatRfc1123(obj.modifiedAtMs)
         return MockResponse(200, obj.bytes, obj.contentType, hdrs)
     }
@@ -342,9 +350,15 @@ class MockWebDavServer(
         val existed = relPath in files
         val contentType = req.contentType ?: "application/octet-stream"
         val nowMs = System.currentTimeMillis()
-        files[relPath] = StoredObject(body.copyOf(), contentType, nowMs)
+        val stored = StoredObject(
+            bytes = body.copyOf(),
+            contentType = contentType,
+            modifiedAtMs = nowMs,
+            metadataTag = md5Hex("meta|$relPath|${++metadataSeq}".toByteArray(Charsets.UTF_8)),
+        )
+        files[relPath] = stored
         val hdrs = linkedMapOf<String, String>()
-        formatEtag(body)?.let { hdrs["ETag"] = it }
+        formatEtag(stored)?.let { hdrs["ETag"] = it }
         hdrs["Last-Modified"] = formatRfc1123(nowMs)
         return MockResponse(if (existed) 204 else 201, extraHeaders = hdrs)
     }
@@ -356,10 +370,11 @@ class MockWebDavServer(
         return if (removedFile || removedCol) MockResponse(204) else MockResponse(404, "Not Found".toByteArray(Charsets.UTF_8), "text/plain")
     }
 
-    private fun formatEtag(bytes: ByteArray): String? = when (etagMode) {
-        EtagMode.STRONG_MD5 -> "\"${md5Hex(bytes)}\""
-        EtagMode.WEAK_UPPERCASE_MD5 -> "W/\"${md5Hex(bytes).uppercase(Locale.ROOT)}\""
-        EtagMode.NON_MD5_MULTIPART -> "\"${md5Hex(bytes).take(16)}-2\""
+    private fun formatEtag(obj: StoredObject): String? = when (etagMode) {
+        EtagMode.STRONG_MD5 -> "\"${md5Hex(obj.bytes)}\""
+        EtagMode.WEAK_UPPERCASE_MD5 -> "W/\"${md5Hex(obj.bytes).uppercase(Locale.ROOT)}\""
+        EtagMode.NON_MD5_MULTIPART -> "\"${md5Hex(obj.bytes).take(16)}-2\""
+        EtagMode.METADATA_32HEX -> "\"${obj.metadataTag ?: md5Hex("meta|fallback".toByteArray())}\""
         EtagMode.NONE -> null
     }
 

@@ -29,8 +29,16 @@ data class DriveFile(
     val modifiedTimeMs: Long = 0L,
     val size: Long = 0L,
     val parents: List<String> = emptyList(),
+    /**
+     * Opaque server revision/ETag token (e.g. Nextcloud/ownCloud 32-hex metadata ETag or S3
+     * multipart ETag). Used strictly for unchanged-since-baseline comparisons against
+     * [SyncBaselineEntry.remoteToken], NEVER compared against local content MD5.
+     */
+    val remoteEtag: String? = null,
 ) {
     val isFolder: Boolean get() = mimeType == DRIVE_FOLDER_MIME
+    /** Token persisted in [SyncBaselineEntry.remoteToken] for fast unchanged checks on future syncs. */
+    val effectiveRemoteToken: String? get() = remoteEtag ?: md5Checksum
 }
 
 class DriveApiException(

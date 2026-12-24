@@ -220,8 +220,10 @@ class WebDavDriveClientTest {
             )
             assertEquals("WA2Port Sync/saves/slot_01.json", uploaded.id)
             assertEquals("slot_01.json", uploaded.name)
-            // Even when server ETag is non-MD5, uploadFile must fall back to computed MD5 of content!
+            // Even when server ETag is non-MD5, uploadFile must fall back to computed MD5 of content
+            // while preserving the server's actual ETag token in remoteEtag for fast unchanged checks!
             assertEquals(md5Hex(content), uploaded.md5Checksum)
+            assertEquals("${md5Hex(content).take(16)}-2", uploaded.remoteEtag)
             assertTrue(uploaded.modifiedTimeMs > 0L)
 
             val downloaded = client.downloadFile(uploaded.id)

@@ -589,4 +589,129 @@ class CloudSyncEngineTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun persistSystemMergePreservesCloudSyncedProgressInsteadOfClobbering() {
+        val systemFile = File(tempDir, "system.json")
+
+        // Simulate cloud sync writing newer remote progress to disk while GameSession holds older memory state.
+        val cloudMerged = SystemData().apply {
+            gflags[80] = 1
+            gflags[300] = 1
+            read.markRead("1001", 10)
+            cgFlags.add("EV_CLOUD")
+            bgmFlags.add(12)
+        }
+        systemFile.writeText(cloudMerged.toJson())
+
+        // In-memory engine only knew about local progress before dispose() / exitToTitle().
+        val inMemory = SystemData().apply {
+            gflags[81] = 1
+            read.markRead("1001", 20)
+            cgFlags.add("EV_LOCAL")
+            bgmFlags.add(5)
+        }
+
+        val written = com.wa2port.android.game.GameSession.mergeAndWriteSystemSync(systemFile, inMemory.toJson())
+        val onDisk = SystemData().apply { loadJson(systemFile.readText()) }
+        assertEquals(written, systemFile.readText())
+
+        // Both cloud-synced and in-memory progress must be preserved via union merge.
+        assertEquals(1, onDisk.gflags[80])
+        assertEquals(1, onDisk.gflags[81])
+        assertEquals(1, onDisk.gflags[300])
+        assertTrue(onDisk.read.isRead("1001", 10))
+        assertTrue(onDisk.read.isRead("1001", 20))
+        assertEquals(setOf("EV_CLOUD", "EV_LOCAL"), onDisk.cgFlags)
+        assertEquals(setOf(5, 12), onDisk.bgmFlags)
+
+        // No stray .tmp files left behind.
+        val tmps = tempDir.listFiles().orEmpty().filter { it.name.endsWith(".tmp") }
+        assertTrue(tmps.isEmpty(), "No stray .tmp files expected: $tmps")
+    }
+
+    @Test
+    fun managerInvokesOnBeforeSyncFlushBeforeSyncReadsSystemJson() = runBlocking {
+        val drive = FakeDriveApi()
+        val systemFile = File(tempDir, "system.json")
+        // Initial on-disk system.json only has gflag 80.
+        val diskSys = SystemData().apply { gflags[80] = 1 }
+        systemFile.writeText(diskSys.toJson())
+
+        // In-memory engine has additional unread-to-disk progress (gflag 82 + read line + CG).
+        val liveEngineSys = SystemData().apply {
+            gflags[80] = 1
+            gflags[82] = 1
+            read.markRead("2001", 42)
+            cgFlags.add("EV_LIVE_UNFLUSHED")
+        }
+
+        val scope = CoroutineScope(SupervisorJob())
+        var flushCalls = 0
+        try {
+            val secrets = InMemorySyncSecretStore(
+                StoredOAuthCredentials(
+                    clientId = "test-client",
+                    accessToken = "tok",
+                    refreshToken = "ref",
+                    expiresAtMs = 9_999_999_999_999L,
+                ),
+            )
+            val manager = CloudSyncManager(
+                secretStore = secrets,
+                isAutoSyncEnabled = { true },
+                filesDir = tempDir,
+                scope = scope,
+                onBeforeSync = {
+                    flushCalls++
+                    com.wa2port.android.game.GameSession.mergeAndWriteSystemSync(systemFile, liveEngineSys.toJson())
+                },
+                clock = SyncClock { 500_000L },
+                driveApiFactory = { drive },
+            )
+
+            val result = manager.syncNow()
+            assertFalse(result.hasErrors, "${result.errors}")
+            assertEquals(1, flushCalls)
+            assertEquals(1, result.uploaded)
+
+            val uploadedBytes = drive.findRemoteByName("system.json")?.second
+            assertNotNull(uploadedBytes)
+            val remoteSys = SystemData().apply { loadJson(uploadedBytes!!.toString(Charsets.UTF_8)) }
+            assertEquals(1, remoteSys.gflags[80])
+            assertEquals(1, remoteSys.gflags[82])
+            assertTrue(remoteSys.read.isRead("2001", 42))
+            assertTrue("EV_LIVE_UNFLUSHED" in remoteSys.cgFlags)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun reloadSystemMergePersistsMergedProgressBackToDiskWhenInMemoryHasExtraProgress() {
+        val systemFile = File(tempDir, "system.json")
+        val diskSys = SystemData().apply {
+            gflags[80] = 1
+            cgFlags.add("EV_FROM_CLOUD")
+        }
+        systemFile.writeText(diskSys.toJson())
+
+        val inMemorySys = SystemData().apply {
+            gflags[81] = 1
+            read.markRead("1005", 7)
+            cgFlags.add("EV_IN_MEMORY")
+        }
+
+        val merged = com.wa2port.android.AppViewModel.mergeDiskSystemAndPersistIfChanged(
+            systemFile = systemFile,
+            inMemoryJson = inMemorySys.toJson(),
+        )
+        assertNotNull(merged)
+        assertEquals(merged, systemFile.readText())
+        val persisted = SystemData().apply { loadJson(systemFile.readText()) }
+        assertEquals(1, persisted.gflags[80])
+        assertEquals(1, persisted.gflags[81])
+        assertTrue(persisted.read.isRead("1005", 7))
+        assertEquals(setOf("EV_FROM_CLOUD", "EV_IN_MEMORY"), persisted.cgFlags)
+    }
 }

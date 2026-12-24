@@ -17,6 +17,7 @@ import com.wa2port.android.bridge.RenderBackend
 import com.wa2port.android.bridge.RenderBackends
 import com.wa2port.android.data.AssetCandidate
 import com.wa2port.android.data.AssetLocator
+import com.wa2port.android.data.AtomicFileWriter
 import com.wa2port.android.data.ImportProgress
 import com.wa2port.android.data.SafImporter
 import com.wa2port.android.data.SaveStore
@@ -109,6 +110,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         filesDir = app.filesDir,
         scope = viewModelScope,
         defaultClientId = BuildConfig.DEFAULT_GDRIVE_CLIENT_ID,
+        onBeforeSync = { flushSystemDataBeforeSync() },
         onLocalDataUpdated = { systemChanged, savesChanged ->
             handleCloudDataUpdated(systemChanged, savesChanged)
         },
@@ -173,14 +175,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Safely merges updated `system.json` from disk into the live engine without losing in-memory progress. */
+    /**
+     * Flushes live in-memory [Wa2Engine.system] progress (read lines, CG/BGM/gflags) to `system.json`
+     * via union-merge before [CloudSyncEngine] inspects disk, matching iOS `WA2App.onBeforeSync`.
+     */
+    private suspend fun flushSystemDataBeforeSync() {
+        val snapshot = withContext(Dispatchers.Main.immediate) {
+            engine?.system?.toJson()
+        } ?: return
+        withContext(Dispatchers.IO) {
+            runCatching { GameSession.mergeAndWriteSystemSync(systemFile, snapshot) }
+        }
+    }
+
+    /**
+     * Safely merges updated `system.json` from disk into the live engine without losing in-memory
+     * progress, and persists the merged payload back to disk when in-memory progress was merged in
+     * (matching iOS `WA2App.reloadSystemDataSafely`).
+     */
     private suspend fun reloadSystemDataSafely() {
         val eng = engine ?: return
-        val diskText = withContext(Dispatchers.IO) {
-            if (systemFile.isFile) runCatching { systemFile.readText() }.getOrNull() else null
+        val inMemoryJson = eng.system.toJson()
+        val merged = withContext(Dispatchers.IO) {
+            mergeDiskSystemAndPersistIfChanged(systemFile, inMemoryJson)
         } ?: return
-        val merged = SystemDataMerger.mergeJson(eng.system.toJson(), diskText) ?: diskText
         runCatching { eng.system.loadJson(merged) }
+    }
+
+    internal companion object {
+        /**
+         * Reads on-disk [systemFile], union-merges [inMemoryJson] with it, and atomically writes
+         * the merged payload back to [systemFile] whenever in-memory progress added fields not yet
+         * present on disk. Returns the merged JSON to load into the live engine, or `null` when
+         * [systemFile] is absent/unreadable.
+         */
+        internal fun mergeDiskSystemAndPersistIfChanged(systemFile: File, inMemoryJson: String): String? =
+            AtomicFileWriter.withFileLock(systemFile) {
+                val disk = if (systemFile.isFile) runCatching { systemFile.readText(Charsets.UTF_8) }.getOrNull() else null
+                if (disk == null) return@withFileLock null
+                val combined = SystemDataMerger.mergeJson(inMemoryJson, disk) ?: disk
+                if (combined != disk) {
+                    runCatching {
+                        AtomicFileWriter.writeBytesLocked(systemFile, combined.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                combined
+            }
     }
 
     /**
