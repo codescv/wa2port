@@ -13,8 +13,6 @@ WA2Port, together with source provenance and reproducible build instructions.
 - **SHA-256**: `8646515b638a3ad303e23af6a3587734447cb8fc0a0c064ecdb8e95c4fd8b389`
 - **License**: GNU Lesser General Public License, Version 2.1 or later (LGPL-2.1-or-later)
 - **Full license text**: [`packages/movie-wasm/COPYING.LGPLv2.1`](packages/movie-wasm/COPYING.LGPLv2.1)
-  (also mirrored at [`app/src/main/cpp/ffmpeg/COPYING.LGPLv2.1`](app/src/main/cpp/ffmpeg/COPYING.LGPLv2.1)
-  for legacy Android native builds)
 
 ### LGPL v2.1 Notice
 
@@ -97,16 +95,11 @@ or overriding `jsUrl` / `wasmUrl`.
    - `WA2_BUILD_CACHE` (default `$HOME/.cache/wa2port-build`)
    - `JOBS` (default `nproc`)
 
-*(Legacy Android native FFmpeg 7.0.2 shared libraries, while `app/` remains
-present during migration, are built separately via `app/src/main/cpp/build_ffmpeg.sh`
-using the same unmodified upstream tarball and SHA-256.)*
-
 ---
 
 ## 2. `wa2vorbis.{js,wasm}` (MIT — Clean-Room, Zero FFmpeg)
 
-- **Source**: `packages/movie-wasm/csrc/wa2_core/ogg_vorbis.{h,cc}` (copied from
-  `ios/Native/wa2_core/ogg_vorbis.{h,cc}`) and
+- **Source**: `packages/movie-wasm/csrc/wa2_core/ogg_vorbis.{h,cc}` and
   `packages/movie-wasm/csrc/wa2vorbis_wasm.cc`.
 - **Origin**: Clean-room Ogg + Vorbis I decoder implemented from the public
   Xiph.Org specifications (RFC 3533 and the Vorbis I specification), compiled

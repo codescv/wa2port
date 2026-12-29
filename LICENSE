@@ -25,12 +25,13 @@ Third-Party & Trademark Notices
 -------------------------------------------------------------------------------
 
 1. FFmpeg (LGPL v2.1+):
-   This project dynamically links against a minimal configuration of FFmpeg 7.0.2
-   (`libavcodec`, `libavformat`, `libavutil`, `libswresample`, `libswscale`) built
-   exclusively with `--disable-gpl --disable-nonfree` via `app/src/main/cpp/build_ffmpeg.sh`.
-   FFmpeg is licensed under the GNU Lesser General Public License (LGPL) version 2.1
-   or later; see `app/src/main/cpp/ffmpeg/COPYING.LGPLv2.1` and
-   `app/src/main/cpp/ffmpeg/README.md` for details and rebuild instructions.
+   This project dynamically loads a standalone, decode-only WebAssembly build of
+   FFmpeg 7.0.2 (`libavcodec`, `libavutil` only; decoders `wmv3`, `vc1`, `wmav2`,
+   `h263`) compiled strictly with `--disable-gpl --disable-nonfree` via
+   `packages/movie-wasm/build.sh`. FFmpeg is licensed under the GNU Lesser General
+   Public License (LGPL) version 2.1 or later; see
+   `packages/movie-wasm/COPYING.LGPLv2.1` and `THIRD_PARTY.md` for details and
+   reproducible build instructions.
 
 2. Bring Your Own Assets (BYOA):
    This repository and its binary releases contain ONLY the clean-room engine
