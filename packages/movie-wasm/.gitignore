@@ -1,0 +1,4 @@
+# Prebuilt WASM artifacts (dynamically loaded LGPL/permissive modules) are committed.
+!dist/
+!dist/*.js
+!dist/*.wasm

@@ -1,6 +1,7 @@
 // WA2Port shell-only Service Worker.
 // - Caches ONLY same-origin app shell assets under /wa2port/ (HTML, JS, CSS, WASM, manifest, icons).
-// - NEVER caches game archives (*.pak), offline AI packs (*.wa2ai), Range requests, or API calls.
+// - NEVER caches game archives (*.pak), offline AI packs (*.wa2ai), Range requests, ?start= queries,
+//   credentialed requests, or external API calls.
 // - Applies updates automatically on next launch (intentionally does NOT call skipWaiting()).
 
 const CACHE_VERSION = '2.0.0';
@@ -10,7 +11,11 @@ const NEVER_CACHE_RE = /\.(?:pak|wa2ai|mp4|ogg|wav)$/i;
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./', './index.html', './manifest.webmanifest']).catch(() => {})),
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        cache.addAll(['./', './index.html', './manifest.webmanifest']).catch(() => {}),
+      ),
   );
 });
 
@@ -29,11 +34,12 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
-  if (req.headers.has('range')) return;
+  if (req.headers.has('range') || req.headers.has('authorization')) return;
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.includes('/_wa2_asset_/')) return;
+  if (url.searchParams.has('start')) return;
   if (NEVER_CACHE_RE.test(url.pathname)) return;
 
   const isNav = req.mode === 'navigate';

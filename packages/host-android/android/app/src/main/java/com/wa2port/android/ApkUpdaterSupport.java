@@ -8,8 +8,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -44,7 +42,7 @@ import java.util.zip.ZipFile;
 final class ApkUpdaterSupport {
     static final int MAX_REDIRECTS = 5;
     static final long MIN_APK_BYTES = 1024L;
-    static final long MAX_APK_BYTES = 256L * 1024L * 1024L;
+    static final long MAX_APK_BYTES = 512L * 1024L * 1024L;
     static final int MAX_CHECKSUM_BYTES = 256 * 1024;
     static final long PROGRESS_THROTTLE_MS = 200L;
     private static final int BUFFER_SIZE = 32 * 1024;
@@ -166,50 +164,20 @@ final class ApkUpdaterSupport {
     }
 
     /**
-     * Strictly validates scheme, host allowlist, URI/URL host parity, absence of userInfo/CRLF,
-     * and port 443.
+     * Strictly validates scheme, absence of userInfo/CRLF, URI/URL host parity, and uniform
+     * WA2Port HTTPS / local-cleartext policy ({@link Wa2HttpPolicy}):
+     * HTTPS allowed for official GitHub + custom proxy endpoints; cleartext {@code http://}
+     * allowed ONLY for {@code localhost}, {@code 127.0.0.1}, and {@code 10.0.2.2}
+     * (matching {@code network_security_config.xml} and local upgrade tests).
      */
     void validateAllowedUrl(URL url) {
-        String full = url.toString();
-        if (full.indexOf('\r') >= 0 || full.indexOf('\n') >= 0) {
-            throw new SecurityException("Refusing APK update URL containing CR/LF");
-        }
-        URI uri;
-        try {
-            uri = url.toURI();
-        } catch (URISyntaxException e) {
-            throw new SecurityException("Malformed APK update URI: " + e.getMessage());
-        }
-        if (url.getUserInfo() != null && !url.getUserInfo().isEmpty()) {
-            throw new SecurityException("Refusing APK update URL with userInfo credentials");
-        }
-        if (uri.getRawUserInfo() != null && !uri.getRawUserInfo().isEmpty()) {
-            throw new SecurityException("Refusing APK update URI with userInfo credentials");
-        }
-
-        String protocol = url.getProtocol() != null ? url.getProtocol().toLowerCase(Locale.ROOT) : "";
-        String urlHost = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
-        String uriHost = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
-        if (urlHost.isEmpty() || !urlHost.equals(uriHost)) {
-            throw new SecurityException("Refusing APK update URL with mismatched URI/URL host");
-        }
-
-        if (allowInsecureLoopback
-            && ("http".equals(protocol) || "https".equals(protocol))
-            && ("127.0.0.1".equals(urlHost) || "localhost".equals(urlHost))) {
-            return;
-        }
-
-        if (!"https".equals(protocol)) {
-            throw new SecurityException("Refusing non-HTTPS APK update URL scheme: " + protocol);
-        }
-        int port = url.getPort();
-        int uriPort = uri.getPort();
-        if ((port != -1 && port != 443) || (uriPort != -1 && uriPort != 443)) {
-            throw new SecurityException("Refusing APK update URL on non-443 port: " + port);
-        }
-        if (!ALLOWED_HOSTS.contains(urlHost)) {
-            throw new SecurityException("Refusing APK update URL on untrusted host: " + urlHost);
+        Wa2HttpPolicy.validateUrl(url.toString());
+        if (!allowInsecureLoopback) {
+            String protocol = url.getProtocol() != null ? url.getProtocol().toLowerCase(Locale.ROOT) : "";
+            String urlHost = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
+            if ("http".equals(protocol) && !Wa2HttpPolicy.LOCAL_CLEARTEXT_HOSTS.contains(urlHost)) {
+                throw new SecurityException("Refusing non-HTTPS APK update URL scheme: " + protocol);
+            }
         }
     }
 
