@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { ReactNode, Ref } from 'react';
 import { IconClose, IconMenu } from '../../components/Icons.js';
 import type { BarPlacement } from './game-layout.js';
 
@@ -21,6 +21,7 @@ export interface QuickBarProps {
   readonly onSetExpanded: (expanded: boolean) => void;
   readonly sideWidthPx: number;
   readonly topHeightPx: number;
+  readonly portraitBarRef?: Ref<HTMLDivElement>;
 }
 
 function QuickKeyButton({ action, fill = false }: { readonly action: QuickBarAction; readonly fill?: boolean }) {
@@ -64,6 +65,7 @@ export function QuickBar({
   onSetExpanded,
   sideWidthPx,
   topHeightPx,
+  portraitBarRef,
 }: QuickBarProps) {
   const opacityStyle = { opacity: idle ? 0.48 : 1 };
 
@@ -152,6 +154,7 @@ export function QuickBar({
   // PORTRAIT_BAR: bottom thumb bar sitting over the bottom safe-area inset
   return (
     <div
+      ref={portraitBarRef}
       className="wa2-quick-portrait"
       data-testid="quickbar-portrait"
       style={opacityStyle}

@@ -85,6 +85,12 @@ export function CgGalleryScreen() {
   const [filter, setFilter] = useState<CgFilter>('ALL');
   const [viewerIndex, setViewerIndex] = useState<number>(0);
 
+  useEffect(() => {
+    return () => {
+      runtime.clearGalleryImageCache?.();
+    };
+  }, [runtime]);
+
   const cgFlags = runtime.engine.system.cgFlags;
   const filteredCards =
     filter === 'ALL' ? runtime.cgCatalog : runtime.cgCatalog.filter((c) => c.category === filter);

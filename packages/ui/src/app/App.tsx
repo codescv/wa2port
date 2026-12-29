@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { ResourceSource } from '@wa2port/engine';
 import {
   createPlatformServices,
@@ -87,11 +87,14 @@ function readDevPlatformParam(): 'android' | 'ios' | 'web' | undefined {
   return undefined;
 }
 
-function Wa2AppShell() {
+function Wa2AppShell({ onBootReady }: { readonly onBootReady?: () => void }) {
   const store = useAppStoreApi();
   const screen = useAppStore((s) => s.screen);
   const runtime = useAppStore((s) => s.runtime);
   const platform = runtime.platform;
+  const onBootReadyRef = useRef(onBootReady);
+  onBootReadyRef.current = onBootReady;
+  const bootSignaledRef = useRef(false);
 
   // Wire Android hardware back button (`window.__wa2HandleBack`) + PlatformServices.onHardwareBack
   useEffect(() => {
@@ -107,26 +110,61 @@ function Wa2AppShell() {
   }, [store, platform]);
 
   // Hydrate real production runtime (engine data, 6-step legacy migration, settings, saves, sync, auto-mount)
+  // and signal `onBootReady` ONLY after `runtime.initialize()` succeeds AND the first hydrated frame renders.
   useEffect(() => {
-    if (!runtime.initialize) return;
     let alive = true;
-    void runtime.initialize({
-      getSettings: () => store.getState().settings,
-      onHydrated: (payload) => {
-        if (!alive) return;
-        store.getState().hydrateFromRealRuntime(payload);
-      },
-      onCloudSyncChange: (cloudSync) => {
-        if (!alive) return;
-        store.getState().applyCloudSyncState(cloudSync);
-      },
-      onFuriganaReady: () => {
-        if (!alive) return;
-        store.getState().refreshCurrentLine();
-      },
-    });
+    let raf1 = 0;
+    let raf2 = 0;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const signalBootAfterFirstPaint = () => {
+      if (!alive || bootSignaledRef.current) return;
+      const fire = () => {
+        if (!alive || bootSignaledRef.current) return;
+        bootSignaledRef.current = true;
+        onBootReadyRef.current?.();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        raf1 = requestAnimationFrame(() => {
+          raf2 = requestAnimationFrame(fire);
+        });
+      } else {
+        fallbackTimer = setTimeout(fire, 0);
+      }
+    };
+
+    if (!runtime.initialize) {
+      signalBootAfterFirstPaint();
+    } else {
+      void runtime
+        .initialize({
+          getSettings: () => store.getState().settings,
+          onHydrated: (payload) => {
+            if (!alive) return;
+            store.getState().hydrateFromRealRuntime(payload);
+          },
+          onCloudSyncChange: (cloudSync) => {
+            if (!alive) return;
+            store.getState().applyCloudSyncState(cloudSync);
+          },
+          onFuriganaReady: () => {
+            if (!alive) return;
+            store.getState().refreshCurrentLine();
+          },
+        })
+        .then(() => {
+          signalBootAfterFirstPaint();
+        })
+        .catch(() => {
+          // Intentionally keep boot unconfirmed on init failure so native OTA rollback stays armed.
+        });
+    }
+
     return () => {
       alive = false;
+      if (raf1 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1);
+      if (raf2 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2);
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
     };
   }, [runtime, store]);
 
@@ -204,6 +242,7 @@ export interface AppProps {
   readonly initialScreen?: ScreenRoute;
   readonly initialSettings?: Partial<SettingsV2>;
   readonly viewportOverride?: ViewportInfo;
+  readonly onBootReady?: () => void;
 }
 
 export function App({
@@ -213,6 +252,7 @@ export function App({
   initialScreen,
   initialSettings,
   viewportOverride,
+  onBootReady,
 }: AppProps) {
   const showSpike = initialRoute === 'spike' || (initialRoute === undefined && isSpikeRouteRequested());
 
@@ -283,7 +323,7 @@ export function App({
       store={appStore}
       {...(viewportOverride ? { viewportOverride } : {})}
     >
-      <Wa2AppShell />
+      <Wa2AppShell {...(onBootReady ? { onBootReady } : {})} />
     </Wa2AppProvider>
   );
 }

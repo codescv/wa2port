@@ -166,10 +166,14 @@ export const DeckLayout = {
   promptDeckDp(textScale: number, stacked: boolean): number {
     const s = this.DECK_SCALE;
     const em = this.em(stacked ? MessageLayout.TWO_COL_PX : MessageLayout.MAIN_PX, textScale, s);
-    const chrome = (1.25 + 0.6) * this.pad(s);
-    const blockH = this.PROMPT_LINES * MessageLayout.LINE_PITCH * em;
-    const second = stacked ? this.STACKED_GAP_DP + blockH : 0;
-    return chrome + blockH + second;
+    // Match actual `.wa2-msg-window` padding (18 + 12px) + 3px border, scaling up on wider decks.
+    const chrome = Math.max(34, (1.25 + 0.6) * this.pad(s));
+    // Reserve ruby-safe pitch (1.85em from `.wa2-rich-block--ruby`) for 3 JP lines so prompt
+    // text never clips to a single line at textScale >= 130%.
+    const jpBlockH = this.DECK_LINES * 1.85 * em;
+    const cnBlockH = this.PROMPT_LINES * MessageLayout.LINE_PITCH * em;
+    const second = stacked ? this.STACKED_GAP_DP + cnBlockH : 0;
+    return chrome + jpBlockH + second;
   },
 
   promptHeight(deckHeight: number, textScale: number, stacked: boolean): number {

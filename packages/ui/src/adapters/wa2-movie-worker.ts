@@ -23,12 +23,35 @@ function resolveWorkerUrl(rawUrl: string): string {
 let preloadedWasmBinary: ArrayBuffer | null = null;
 let resolveWasmInit: (() => void) | null = null;
 let wasmInitPromise: Promise<void> | null = null;
+let activeSessionId = 0;
+let inBenchmark = false;
+
+interface PullAudioCapableRuntime {
+  pullAudio?: (targetPtsMs: number) => Promise<void>;
+}
 
 const post = (msg: MovieWorkerMessage, transfer?: Transferable[]): void => {
-  if (transfer && transfer.length > 0) {
-    self.postMessage(msg, transfer);
-  } else {
+  // Always let I/O proxy requests and benchmark results pass immediately.
+  if (msg.type === 'read' || msg.type === 'benchmarkResult') {
+    if (transfer && transfer.length > 0) {
+      self.postMessage(msg, transfer);
+    } else {
+      self.postMessage(msg);
+    }
+    return;
+  }
+  // Allow errors raised during pre-open AUTO benchmark to reach the controller.
+  if (msg.type === 'error' && inBenchmark && activeSessionId === 0) {
     self.postMessage(msg);
+    return;
+  }
+  // Drop stale session replies emitted after `close`.
+  if (activeSessionId === 0) return;
+  const tagged = { ...msg, sessionId: activeSessionId };
+  if (transfer && transfer.length > 0) {
+    self.postMessage(tagged, transfer);
+  } else {
+    self.postMessage(tagged);
   }
 };
 
@@ -52,7 +75,9 @@ const runtime = new MovieRuntime({
 // Serialize control commands while letting I/O proxy replies resolve immediately.
 let commandChain: Promise<void> = Promise.resolve();
 
-self.onmessage = (ev: MessageEvent<MovieWorkerCommand | { type: string; buffer?: ArrayBuffer }>): void => {
+self.onmessage = (
+  ev: MessageEvent<MovieWorkerCommand | { type: string; buffer?: ArrayBuffer; targetPtsMs?: number }>,
+): void => {
   const raw = ev.data;
   if (typeof raw !== 'object' || raw === null) return;
   if (raw.type === 'wasmInitPending') {
@@ -78,13 +103,35 @@ self.onmessage = (ev: MessageEvent<MovieWorkerCommand | { type: string; buffer?:
     return;
   }
   if (cmd.type === 'close') {
+    activeSessionId = 0;
+    inBenchmark = false;
     io.cancelAll();
     runtime.close();
     commandChain = Promise.resolve();
     return;
   }
+  if (cmd.type === 'open') {
+    activeSessionId = cmd.id;
+  }
+  const cmdSession = activeSessionId;
+  const rawType = raw.type;
   commandChain = commandChain.then(async () => {
+    if (rawType !== 'benchmark' && cmdSession !== activeSessionId) return;
     try {
+      if (rawType === 'pullAudio') {
+        const rawTarget = (raw as { targetPtsMs?: unknown }).targetPtsMs;
+        const targetPtsMs = typeof rawTarget === 'number' ? rawTarget : 0;
+        const maybeAudio = runtime as unknown as PullAudioCapableRuntime;
+        if (typeof maybeAudio.pullAudio === 'function') {
+          await maybeAudio.pullAudio(targetPtsMs);
+          if (cmdSession === activeSessionId && activeSessionId !== 0) {
+            self.postMessage({ type: 'audioPulled', sessionId: activeSessionId });
+          }
+        } else {
+          await runtime.pull(targetPtsMs, false);
+        }
+        return;
+      }
       switch (cmd.type) {
         case 'open':
           await runtime.open(cmd.id, cmd.path, cmd.fileSize);
@@ -93,10 +140,16 @@ self.onmessage = (ev: MessageEvent<MovieWorkerCommand | { type: string; buffer?:
           await runtime.pull(cmd.targetPtsMs, cmd.skipToNextKeyframe);
           break;
         case 'benchmark':
-          await runtime.benchmark(cmd.path, cmd.fileSize, cmd.maxFrames);
+          inBenchmark = true;
+          try {
+            await runtime.benchmark(cmd.path, cmd.fileSize, cmd.maxFrames);
+          } finally {
+            inBenchmark = false;
+          }
           break;
       }
     } catch (err: unknown) {
+      if (rawType !== 'benchmark' && cmdSession !== activeSessionId) return;
       const message = err instanceof Error ? err.message : String(err);
       post({ type: 'error', message });
     }
