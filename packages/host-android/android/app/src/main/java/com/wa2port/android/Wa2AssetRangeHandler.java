@@ -386,18 +386,37 @@ final class Wa2AssetRangeHandler {
             return errorResponse(404, "Not Found", "Not Found");
         }
 
-        String rangeHeader = findHeaderCaseInsensitive(request.getRequestHeaders(), "Range");
-        if (rangeHeader == null || rangeHeader.trim().isEmpty()) {
-            // Query-param range fallback (?start=<n>&end=<m>) bypasses Android WebView's
-            // AndroidStreamReaderURLLoader Range/skip/32-bit available() limits on >2 GiB files
-            // while still returning HTTP 206 + Content-Range backed by 64-bit FileChannel seeking.
-            String qStart = url.getQueryParameter("start");
-            String qEnd = url.getQueryParameter("end");
-            if (qStart != null && !qStart.trim().isEmpty()) {
-                rangeHeader = "bytes=" + qStart.trim() + "-" + (qEnd != null ? qEnd.trim() : "");
-            }
-        }
+        String rangeHeader = resolveEffectiveRangeHeader(
+            findHeaderCaseInsensitive(request.getRequestHeaders(), "Range"),
+            url.getQueryParameter("start"),
+            url.getQueryParameter("end")
+        );
         return serveFileRange(target, method, rangeHeader);
+    }
+
+    /**
+     * Resolves an effective {@code Range: bytes=...} header, falling back to query-param
+     * {@code ?start=<n>&end=<m>} when no {@code Range:} header is present on the wire.
+     *
+     * <p>The query-param path bypasses Android WebView's {@code AndroidStreamReaderURLLoader}
+     * Range/skip/32-bit {@code available()} limits on &gt;2 GiB files while still returning
+     * HTTP 206 + {@code Content-Range} backed by 64-bit {@link FileChannel} seeking.
+     */
+    @Nullable
+    static String resolveEffectiveRangeHeader(
+        @Nullable String rangeHeader,
+        @Nullable String queryStart,
+        @Nullable String queryEnd
+    ) {
+        if (rangeHeader != null && !rangeHeader.trim().isEmpty()) {
+            return rangeHeader.trim();
+        }
+        if (queryStart != null && !queryStart.trim().isEmpty()) {
+            String start = queryStart.trim();
+            String end = queryEnd != null ? queryEnd.trim() : "";
+            return "bytes=" + start + "-" + end;
+        }
+        return null;
     }
 
     static WebResourceResponse serveFileRange(File file, String method, @Nullable String rangeHeader) {

@@ -15,8 +15,13 @@ final class DiagnosticLogRedactor {
     private static final String SECRET_KEY_CORE =
         "(?:[A-Za-z0-9]+[_-])*"
             + "(?:pass(?:word|phrase)?|passwd|pwd|psk|secret"
-            + "|client[_-]secret|access[_-]token|refresh[_-]token|id[_-]token"
-            + "|api[_-]?key|x[_-](?:goog[_-])?api[_-]key|pin)";
+            + "|client[_-]secret|access[_-]token|refresh[_-]token|id[_-]token|code[_-]verifier"
+            + "|api[_-]?key|x[_-](?:goog[_-])?api[_-]key|private[_-]?key|extra[_-]?headers|pin)";
+
+    private static final Pattern PEM_PRIVATE_KEY =
+        Pattern.compile(
+            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        );
 
     private static final Pattern WIFI_QR =
         Pattern.compile("(WIFI:(?:[A-Za-z]{1,8}:(?:\\\\.|[^;\\\\])*+;)*?P:)((?:\\\\.|[^;\\\\])++)");
@@ -87,7 +92,8 @@ final class DiagnosticLogRedactor {
 
     static String redact(String input) {
         if (input == null || input.isEmpty()) return input == null ? "" : input;
-        String out = replaceGroupPrefix(WIFI_QR, input, "<redacted>");
+        String out = PEM_PRIVATE_KEY.matcher(input).replaceAll("<redacted-private-key>");
+        out = replaceGroupPrefix(WIFI_QR, out, "<redacted>");
         out = replaceGroupPrefix(AUTH_HEADER, out, "<redacted>");
         out = replaceStandaloneBearerBasic(out);
         out = replaceUrlCredentials(out);
