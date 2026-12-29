@@ -15,7 +15,8 @@
 3. **WebGL2 + Streaming WebAudio + TS ASF Demuxer + Decode-Only FFmpeg 7.0.2 WASM**:
    - **Stage Renderer**: WebGL2 `1280×720` premultiplied-alpha pipeline (premultiply in decode worker, upload `ArrayBufferView`), exact `StageComposer.kt` draw order (layers before CG), GPU AMP LUTs (`256`/`768`/`1280`-byte layouts), `0.25` softness mask transitions, `FB`/`F` brightness/flash, snow weather (`weather != null`), and YUV420p movie blitting (`<= 128 MB` textures; `<= 96 MB` active on iOS).
    - **Audio Engine**: All Ogg Vorbis decoded by WASM (`ios/Native/wa2_core/ogg_vorbis.{h,cc}` streaming `Open/Decode/Rewind`) inside an audio Worker (no `decodeAudioData` Vorbis probe path); RIFF WAV parsed in TS. Clips `> 10 s` (all BGM & long SE) stream through an `AudioWorklet` ring-buffer player per channel fed in Range chunks; short clips (`<= 10 s`) decode to `AudioBufferSourceNode` (`<= 32 MB` PCM LRU). Combined audio budget `<= 48 MB` (total media budget: textures `<= 128 MB` + audio `<= 48 MB`).
-   - **Movie Decoder (`packages/movie-wasm`)**: Pure TypeScript ASF demuxer (handling all 32 actual `mv*.pak` files including compressed payloads `replicatedDataLength == 1` and `3000 ms` preroll) over async HTTP Range / `Blob.slice` + **decode-only** single-threaded non-SIMD FFmpeg 7.0.2 WASM (`libavcodec` + `libavutil` only; NO `libavformat`, NO `swscale`, NO `swresample`, NO `ASYNCIFY`, NO `SharedArrayBuffer`/COOP).
+   - **Movie Decoder (`packages/movie-wasm`)**: Pure TypeScript ASF demuxer (handling all 32 actual `mv*.pak` files including single/multi-payload packets, compressed payloads `replicatedDataLength == 1`, and `3000 ms` preroll) fed via the unified **main-thread I/O proxy** + **decode-only** single-threaded non-SIMD FFmpeg 7.0.2 WASM (`libavcodec` + `libavutil` only; NO `libavformat`, NO `swscale`, NO `swresample`, NO `ASYNCIFY`, NO `SharedArrayBuffer`/COOP).
+   - **Unified Main-Thread I/O Proxy (All Platforms)**: `ResourceSource` lives exclusively on the main thread (native: `fetch(baseUrl + rel, { headers: { Range } })` to `/_wa2_asset_/`; web: `File.slice`). Workers never fetch assets directly; they issue bounded `{ type: 'read', id, path, offset, length }` requests (`<= 4` in-flight per worker, `<= 8 MiB` each) and receive transferred `ArrayBuffer` replies. Native builds never register the PWA Service Worker, and Android `ServiceWorkerClient` returns `403` for `/_wa2_asset_/`.
 4. **Minimal Native Plugin Surface**:
    - Standard/confined Capacitor plugins: `App`, `Filesystem` (jailed to app data root minus `vibe_ota`), `Console`. (`CapacitorHttp` fetch patching is **disabled** on Android and **removed** from `host-ios`.)
    - Custom `Wa2Native` plugin — **exact 15 methods (nothing else)**: `importGameFolder`, `getResourceRoot`, `listResources`, `setKeepAwake`, `setOrientation`, `setImmersive`, `authSession`, `secureGet`, `secureSet`, `secureRemove`, `legacyExport`, `markLegacyMigrated`, `httpRequest`, `downloadFile`, `cancelDownload`.
@@ -274,10 +275,10 @@ wa2port/
     │       ├── asf/
     │       │   ├── asf-guids.ts          # Header, FileProps, StreamProps, Data, SimpleIndex GUIDs
     │       │   ├── asf-header.ts         # BITMAPINFOHEADER / WAVEFORMATEX extradata, preroll, packetSize
-    │       │   ├── asf-demuxer.ts        # Async Range packet reader: EC 0x82, multi-payload, compressed repLen==1, fragment reassembly, keyframe flag
+    │       │   ├── asf-demuxer.ts        # Main-thread-proxied Range packet reader: EC 0x82, single/multi-payload + padding, compressed repLen==1, fragment reassembly, keyframe flag
     │       │   └── asf-demuxer.test.ts   # Synthetic ASF unit tests + WA2_RESOURCE_DIR 32-file ffprobe parity test
-    │       ├── protocol.ts               # Movie worker & audio decode worker message protocols
-    │       ├── movie-worker.ts           # Dedicated worker: TS ASF demuxer + wa2movie.wasm (async Range fetch or transferred File.slice)
+    │       ├── protocol.ts               # Shared WorkerIoRead proxy + movie/audio worker message protocols
+    │       ├── movie-worker.ts           # Dedicated worker: TS ASF demuxer + wa2movie.wasm (main-thread I/O proxy, zero direct fetch)
     │       ├── movie-benchmark.ts        # One-time ~30-frame off-screen HD benchmark for AUTO -> SD selection
     │       └── vorbis-stream.ts          # Streaming Ogg Vorbis WASM wrapper (Open/Decode/Rewind) + TS RIFF WAV stream parser
     │
@@ -660,16 +661,20 @@ export interface ResourceSlice {
   readonly name: string;
 }
 
+/**
+ * Lives ONLY on the main thread across all platforms:
+ * - Native (Android/iOS): `fetch(baseUrl + relPath, { headers: { Range } })` against `/_wa2_asset_/`.
+ * - Web: `File.slice(offset, offset + length).arrayBuffer()`.
+ * Workers never call `fetch` or hold `ResourceSource`; they request ranges through the main-thread I/O proxy.
+ */
 export interface ResourceSource {
   readonly kind: 'capacitor-android' | 'capacitor-ios' | 'web-fsa' | 'web-filelist' | 'memory';
   readonly displayLabel: string;
   listDir(relDir: string): Promise<readonly ResourceEntry[]>;
   stat(relPath: string): Promise<{ size: number } | null>;
   readRange(relPath: string, offset: number, length: number): Promise<Uint8Array>;
-  /** Native: https://localhost/_wa2_asset_/<relPath> or capacitor://localhost/_capacitor_file_<encoded>; Web: null. */
+  /** Main-thread-only URL for native `<video>` playback of loose `mvNN.mp4` files (never used from Workers). */
   toRangeUrl?(relPath: string): string | null;
-  /** Web only: returns Blob/File for zero-copy Worker Blob.slice reads without copying through main thread. */
-  getFileObject?(relPath: string): Promise<File | null>;
   close(): Promise<void>;
 }
 
@@ -1080,12 +1085,44 @@ export interface Yuv420Frame {
   readonly v: Uint8Array;
 }
 
-// Main Thread -> Movie Worker (NO rangeRequest/rangeResponse, NO Asyncify!)
+/**
+ * Shared main-thread I/O proxy protocol used by ALL workers (image decode, audio decode, movie demux/decode).
+ * Workers NEVER fetch `/_wa2_asset_/` or read files directly.
+ * Per-worker backpressure bounds enforced by the main-thread proxy:
+ *   - MAX_INFLIGHT_READS_PER_WORKER = 4
+ *   - MAX_READ_BYTES = 8 * 1024 * 1024 (8 MiB)
+ */
+export const WORKER_IO_MAX_INFLIGHT = 4;
+export const WORKER_IO_MAX_READ_BYTES = 8 * 1024 * 1024;
+
+export type WorkerIoErrorCode =
+  | 'NOT_FOUND'
+  | 'OUT_OF_RANGE'
+  | 'LIMIT_EXCEEDED'
+  | 'ABORTED'
+  | 'IO_ERROR';
+
+// Worker -> Main Thread
+export interface WorkerIoReadRequest {
+  readonly type: 'read';
+  readonly id: number;
+  readonly path: string;          // relative path under WA2 resource root
+  readonly offset: number;        // safe int <= 2^53-1 (supports >4 GiB)
+  readonly length: number;        // 1 .. WORKER_IO_MAX_READ_BYTES
+}
+
+// Main Thread -> Worker (`buffer` transferred via postMessage transferList)
+export type WorkerIoReadReply =
+  | { readonly type: 'readResult'; readonly id: number; readonly buffer: ArrayBuffer }
+  | { readonly type: 'readError'; readonly id: number; readonly code: WorkerIoErrorCode };
+
+// Main Thread -> Movie Worker (NO direct Worker fetch, NO Asyncify!)
 export type MovieWorkerCommand =
-  | { type: 'open'; id: number; fileSize: number; rangeUrl: string | null; file?: File }
+  | { type: 'open'; id: number; path: string; fileSize: number }
   | { type: 'pull'; targetPtsMs: number; skipToNextKeyframe: boolean }
-  | { type: 'benchmark'; fileSize: number; rangeUrl: string | null; file?: File; maxFrames: number }
-  | { type: 'close' };
+  | { type: 'benchmark'; path: string; fileSize: number; maxFrames: number }
+  | { type: 'close' }
+  | WorkerIoReadReply;
 
 export type MovieWorkerMessage =
   | { type: 'opened'; id: number; width: number; height: number; sarNum: number; sarDen: number; durationMs: number; sampleRate: number; channels: number }
@@ -1093,7 +1130,8 @@ export type MovieWorkerMessage =
   | { type: 'audioChunk'; ptsMs: number; sampleRate: number; channels: number; pcmInterleavedF32: Float32Array }
   | { type: 'benchmarkResult'; framesDecoded: number; avgMs: number; p95Ms: number; recommendSd: boolean }
   | { type: 'eof' }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  | WorkerIoReadRequest;
 ```
 
 ---
@@ -1177,14 +1215,16 @@ Extracted directly from `core/src/main/kotlin/com/wa2port/core/update/{AppUpdate
 
 ## (e) Detailed Renderer, Audio, and FFmpeg/Vorbis WASM Movie Design
 
-### e.1 Thread & Worker Split
+### e.1 Thread & Worker Split (Unified Main-Thread I/O Proxy)
+
+> **Why Main-Thread I/O Proxy on All Platforms**: The M0 Android emulator spike proved that dedicated-Worker `fetch()` calls to `/_wa2_asset_/` bypass `WebViewClient.shouldInterceptRequest` on Android WebView. Keeping `ResourceSource` exclusively on the main thread (native: `fetch(baseUrl + rel, { headers: { Range } })` to `/_wa2_asset_/`; web: `File.slice`) gives **one unified, zero-branch I/O path across Web, Android, and iOS**. Workers never fetch assets directly: they send `{ type: 'read', id, path, offset, length }` and receive `{ type: 'readResult', id, buffer }` (zero-copy transferred `ArrayBuffer`) or `{ type: 'readError', id, code }`. Each worker is bounded to **`<= 4` in-flight reads** and **`<= 8 MiB` per read**; movie and BGM streams prefetch ahead through this proxy to hide message-hop latency. Native builds never register the PWA Service Worker, and Android's `ServiceWorkerClient` continues returning `403` for `/_wa2_asset_/`.
 
 | Thread / Worker | Owns | Rationale |
 |---|---|---|
-| **Main Thread** | React UI, synchronous `Wa2Engine` VM ticks, WebGL2 draw (`StageRenderer`), WebAudio graph (`Wa2AudioEngine`), gesture arbitration | Sub-ms tap/reveal latency; zero async VM yield; WebGL2/WebAudio API requirement. |
-| **Image Decode Worker (`decode-worker.ts`)** | KCAP/Okumura LZSS + TGA/BMP decoding + **straight-to-premultiplied RGBA conversion** + AMP LUT parsing (`256`/`768`/`1280` B) + CN glyph atlas extraction + `wa2_furigana.bin` parsing | Keeps heavy 1280×720 LZSS+TGA decode off UI thread; transfers premultiplied `Uint8Array` (`ArrayBufferView`) directly for `gl.texImage2D`. |
-| **Audio Decode Worker (`audio-decode-worker.ts`) + `AudioWorklet` (`stream-worklet.ts`)** | `wa2vorbis.wasm` streaming (`Open/Decode/Rewind` from `ios/Native/wa2_core/ogg_vorbis.{h,cc}`) + pure-TS RIFF WAV parser; feeds `AudioWorklet` ring buffers for clips `> 10 s` and decodes short clips `<= 10 s` | Eliminates ~139 MB single-BGM Float32 RAM spikes and 53 MB WAV spikes; unifies Android/iOS/Web on one exact Vorbis path. |
-| **Movie Worker (`movie-worker.ts`)** | Pure-TS ASF demuxer (`packages/movie-wasm/src/asf/`) over async Range `fetch` / `File.slice` + decode-only FFmpeg 7.0.2 WASM (`wa2movie.wasm`, no `libavformat`, no `AVIOContext`, no `ASYNCIFY`) | Zero re-entrancy hazards, zero blocking sync I/O, zero `SharedArrayBuffer`/COOP requirement; transfers YUV420p planes + Float32 PCM cleanly. |
+| **Main Thread** | React UI, synchronous `Wa2Engine` VM ticks, **`ResourceSource` & Worker I/O proxy**, WebGL2 draw (`StageRenderer`), WebAudio graph (`Wa2AudioEngine`), gesture arbitration | Sub-ms tap/reveal latency; zero async VM yield; guarantees Android/iOS WebView interception on `/_wa2_asset_/` and uniform Web `File.slice` handling. |
+| **Image Decode Worker (`decode-worker.ts`)** | KCAP/Okumura LZSS + TGA/BMP decoding + **straight-to-premultiplied RGBA conversion** + AMP LUT parsing (`256`/`768`/`1280` B) + CN glyph atlas extraction + `wa2_furigana.bin` parsing (reads bytes via main-thread I/O proxy) | Keeps heavy 1280×720 LZSS+TGA decode off UI thread; transfers premultiplied `Uint8Array` (`ArrayBufferView`) directly for `gl.texImage2D`. |
+| **Audio Decode Worker (`audio-decode-worker.ts`) + `AudioWorklet` (`stream-worklet.ts`)** | `wa2vorbis.wasm` streaming (`Open/Decode/Rewind` from `ios/Native/wa2_core/ogg_vorbis.{h,cc}`) + pure-TS RIFF WAV parser; prefetches Range chunks via main-thread I/O proxy (`<= 4` in-flight, `<= 8 MiB` each); feeds `AudioWorklet` ring buffers for clips `> 10 s` and decodes short clips `<= 10 s` | Eliminates ~139 MB single-BGM Float32 RAM spikes and 53 MB WAV spikes; unifies Android/iOS/Web on one exact Vorbis + I/O path. |
+| **Movie Worker (`movie-worker.ts`)** | Pure-TS ASF demuxer (`packages/movie-wasm/src/asf/`) prefetching Range windows via main-thread I/O proxy + decode-only FFmpeg 7.0.2 WASM (`wa2movie.wasm`, no `libavformat`, no `AVIOContext`, no `ASYNCIFY`) | Zero direct Worker fetch, zero blocking sync I/O, zero `SharedArrayBuffer`/COOP requirement; transfers YUV420p planes + Float32 PCM cleanly. |
 
 ### e.2 WebGL2 `1280×720` Premultiplied-Alpha Renderer (`<= 128 MB` Textures)
 
@@ -1224,8 +1264,8 @@ Measured against the real WA2 archives: `BGM.PAK` contains 108 entries with the 
    - **Ogg Vorbis**: All `.ogg` clips decode through `wa2vorbis.wasm` compiled from `ios/Native/wa2_core/ogg_vorbis.{h,cc}` using its streaming `OggVorbisDecoder` (`Open` / `Decode` / `Rewind`) inside `audio-decode-worker.ts`.
    - **RIFF WAV**: Pure-TS streaming parser reads `fmt ` + `data` chunks directly in Range slices (supports PCM 8/16/24/32-bit & IEEE float32).
 2. **Tiered Playback by Clip Duration (`10 s` Threshold)**:
-   - **Long clips (`> 10 s` — all BGM tracks & long ambient SE)**: Streamed in `64 KiB` Range chunks inside `audio-decode-worker.ts` → transferred as `4096`-frame Float32 chunks into a per-channel `AudioWorklet` ring buffer (`~1.5 s` buffered ≈ `576 KB` per active channel). On `capacitor://`, load `stream-worklet.ts` via same-origin module URL with automatic `Blob` URL fallback (validated in **M0 Spike**).
-   - **Short clips (`<= 10 s` — voice lines & short SE)**: Decoded to `AudioBuffer` played via `AudioBufferSourceNode` and cached in `pcm-lru.ts` capped strictly at **`<= 32 MB`**.
+   - **Long clips (`> 10 s` — all BGM tracks & long ambient SE)**: `audio-decode-worker.ts` prefetches `64 KiB` Range chunks ahead through the **main-thread I/O proxy** (`{ type: 'read' }` → transferred `ArrayBuffer`, `<= 4` in-flight, `<= 8 MiB` max) and feeds decoded `4096`-frame Float32 chunks into a per-channel `AudioWorklet` ring buffer (`~1.5 s` buffered ≈ `576 KB` per active channel). On `capacitor://`, load `stream-worklet.ts` via same-origin module URL with automatic `Blob` URL fallback (validated in **M0 Spike**).
+   - **Short clips (`<= 10 s` — voice lines & short SE)**: Read via main-thread `ResourceSource.readRange`, decoded via `audio-decode-worker.ts` to `AudioBuffer`, played via `AudioBufferSourceNode`, and cached in `pcm-lru.ts` capped strictly at **`<= 32 MB`**.
 3. **Exact `AudioEngine.kt` Semantics**:
    - **BGM (`AudioEngine.kt:136-158`)**: If `cur.key === e.loop`, only fade volume (`fadeTo(volume, e.fadeMs)`); otherwise fade out old track (`fadeOutAndRelease`) and start new track: when `e.intro != null`, stream `e.intro` (`BGM_nnn_A`) once and transition at the exact sample boundary to `e.loop` (`BGM_nnn_B`) looping seamlessly via `Rewind()` on EOF (zero gap, zero double-buffering whole tracks).
    - **SE (`AudioEngine.kt:160-175`)**: Channel `8` (`SE_ONESHOT_CHANNEL`) with `!e.loop` overlaps multiple one-shots and self-releases on EOF; all other channels (`0..3`, etc.) replace any active sound on that channel and loop seamlessly when `e.loop === true`. `SeVolume` ramps gain smoothly (`fadeMs`).
@@ -1252,7 +1292,7 @@ All 32 files (16 HD `mv*0.pak` + 16 SD `mv*1.pak` twins; uppercase names in `IC/
 | **16 SD Twins** (`mv001`, `IC/mv011`, `IC/mv021`, `IC/MV071`, `IC/MV081`, `IC/MV091`, `mv101..141`, `mv201..241`) | 0.5–52.6 MB | **704×480 (SAR 40:33 → 16:9)** | 0.12–2.93 Mbps | 24 / 29.97 / 30 fps | 48 kHz | 5493 / 8223 / 16000 B, `rep=[8,10]` or `[8,12]`, comp=false |
 
 #### Pure-TS ASF Demuxer Spec (`packages/movie-wasm/src/asf/`)
-- **No `ASYNCIFY`, No Sync XHR, No `AVIOContext`**: All reads inside `movie-worker.ts` are plain async `fetch(rangeUrl, { headers: { Range } })` (native) or `await file.slice(off, end).arrayBuffer()` (web), prefetching 256 KiB aligned windows (~16–46 ASF packets per read).
+- **Unified Main-Thread I/O Proxy (No Direct Worker Fetch, No `ASYNCIFY`, No Sync XHR, No `AVIOContext`)**: `movie-worker.ts` never calls `fetch` or `File.slice` directly. It prefetches `256 KiB` aligned windows (~16–46 ASF packets) ahead via `{ type: 'read', id, path, offset, length }` to the main-thread `ResourceSource` (which executes HTTP Range `fetch` against `/_wa2_asset_/` on Android/iOS or `File.slice` on Web) and receives zero-copy transferred `ArrayBuffer`s (`<= 4` in-flight reads, `<= 8 MiB` max).
 - **Mandatory ASF Features Verified Against Corpus**:
   1. Header Object (`30 B` header + child objects): `File Properties` (`minPacketSize`, `maxPacketSize`, `dataPacketCount`, `prerollMs = 3000`), `Stream Properties` (video `BITMAPINFOHEADER` + WMV3 extradata; audio `WAVEFORMATEX` + WMAv2 extradata).
   2. Data Object (`50 B` header) → sequential fixed-size data packets.
@@ -1302,7 +1342,7 @@ All 32 files (16 HD `mv*0.pak` + 16 SD `mv*1.pak` twins; uppercase names in `IC/
 
 Before building full UI/engine screens, execute a focused 1-day native+web prototype verifying all 4 platform boundaries on **Android Emulator** and **iOS Simulator**:
 1. ES module Worker (`type: 'module'`) loads and runs under `https://localhost` (Android) and `capacitor://localhost` (iOS).
-2. HTTP `Range` (`206 Partial Content`) fetch of a multi-GB / `> 4 GB` sparse test file through `/_wa2_asset_/` (Android) and `capacitor://localhost` (iOS) succeeds from **inside a Web Worker**.
+2. Main-thread HTTP `Range` (`206 Partial Content`) fetch of a multi-GB / `> 4 GB` sparse test file through `/_wa2_asset_/` (Android & iOS) or `File.slice`/`Blob.slice` (Web), transferring the `ArrayBuffer` to the ES module Worker via `postMessage(..., [buf])` for exact byte verification (plus an informational, non-gating `worker_direct_fetch` row; Android `ServiceWorkerClient` continues returning `403` for `/_wa2_asset_/`).
 3. `AudioWorklet.addModule` loads and outputs silence/sine cleanly (testing direct module URL + `Blob` URL fallback under `capacitor://`).
 4. WebGL2 context (`webgl2`) creates cleanly, uploads premultiplied `Uint8Array` textures + `256×1` LUT texture, and renders non-black pixels.
 
@@ -1423,7 +1463,7 @@ Runs against `@wa2port/ui` dev harness + `host-web` build using `e2e/fixtures/sy
 
 | # | Risk / Edge Case | Why It Matters in WA2Port | Concrete Mitigation |
 |---|---|---|---|
-| 1 | **Multi-GB PAK Range Serving & Path-Jail Security (`/_wa2_asset_/` & `CapacitorSchemeHandler`)** | PAKs (`VOICE.PAK`, `char.pak`, `mv210.pak` up to 231 MB+) live outside `filesDir` (`externalFilesDir/wa2` or legacy `settings.assetPath` on Android; `Documents/wa2` or security-scoped bookmark on iOS). Making root JS-settable or shipping `Access-Control-Allow-Origin: *` risks arbitrary file read / cross-origin exfiltration. | **Android**: `Wa2AssetRangeHandler` on `https://localhost/_wa2_asset_/<relPath>` resolves `assetRoot` **natively only** in `AssetLocator.candidates` order — (1) legacy `settings.assetPath` read natively from `filesDir/settings.json` (used ONLY if absolute, canonicalized outside `context.dataDir`/`filesDir`/`vibe_ota`, and a valid PAK set), (2) `getExternalFilesDir(null)/wa2`, (3) `/data/local/tmp/wa2` (never JS-settable) — enforces `GET`/`HEAD` only, canonicalizes symlinks with trailing-slash prefix check, omits `Access-Control-Allow-Origin: *`, streams exact `FileChannel` `206 Partial Content` slices, and enables the Service Worker interception guard.<br>**iOS**: `CapacitorSchemeHandler` serves `GET`/`HEAD` only, omits `Access-Control-Allow-Origin: *`, resolves symlinks (`resolvingSymlinksInPath()`) with trailing-slash prefix checks against `dataRoot` (minus `vibe_ota`), `Documents/wa2`, and active security-scoped bookmark (preserving legacy `wa2port.gameFolderBookmark` + `startAccessingSecurityScopedResource` lifecycle). |
+| 1 | **Multi-GB PAK Range Serving, Worker Interception & Path-Jail Security (`/_wa2_asset_/` & `CapacitorSchemeHandler`)** | PAKs (`VOICE.PAK`, `char.pak`, `mv210.pak` up to 231 MB+) live outside `filesDir` (`externalFilesDir/wa2` or legacy `settings.assetPath` on Android; `Documents/wa2` or security-scoped bookmark on iOS). Making root JS-settable or shipping `Access-Control-Allow-Origin: *` risks arbitrary file read / cross-origin exfiltration, and dedicated-Worker `fetch()` bypasses `WebViewClient.shouldInterceptRequest` on Android WebView. | **All Platforms**: Keep `ResourceSource` exclusively on the main thread and proxy all Worker asset reads via bounded `{ type: 'read' }` → transferable `{ type: 'readResult', buffer }` messages (`<= 4` in-flight, `<= 8 MiB` each); native builds never register the PWA Service Worker.<br>**Android**: `Wa2AssetRangeHandler` on `https://localhost/_wa2_asset_/<relPath>` resolves `assetRoot` **natively only** in `AssetLocator.candidates` order — (1) legacy `settings.assetPath` read natively from `filesDir/settings.json` (used ONLY if absolute, canonicalized outside `context.dataDir`/`filesDir`/`vibe_ota`, and a valid PAK set), (2) `getExternalFilesDir(null)/wa2`, (3) `/data/local/tmp/wa2` (never JS-settable) — enforces `GET`/`HEAD` only, canonicalizes symlinks with trailing-slash prefix check, omits `Access-Control-Allow-Origin: *`, streams exact `FileChannel` `206 Partial Content` slices, and `ServiceWorkerClient` returns `403` for `/_wa2_asset_/`.<br>**iOS**: `CapacitorSchemeHandler` serves `GET`/`HEAD` only, omits `Access-Control-Allow-Origin: *`, resolves symlinks (`resolvingSymlinksInPath()`) with trailing-slash prefix checks against `dataRoot` (minus `vibe_ota`), `Documents/wa2`, and active security-scoped bookmark (preserving legacy `wa2port.gameFolderBookmark` + `startAccessingSecurityScopedResource` lifecycle). |
 | 2 | **Long BGM (361.8 s → 139 MB PCM) & 53 MB WAV SE OOM** | Whole-clip `decodeAudioData` blows mobile/WKWebView memory on a single BGM track or large WAV SE. | Stream every clip `> 10 s` via `audio-decode-worker.ts` (`wa2vorbis.wasm` streaming `Open/Decode/Rewind` + TS WAV parser) → `AudioWorklet` ring buffer (`~576 KB`/channel); cap short-clip PCM LRU at `<= 32 MB` and total audio memory at `<= 48 MB`. |
 | 3 | **Compressed ASF Payloads (`repLen == 1`) & Movie WASM Performance** | 6 of 16 HD movies (`mv000`, `IC/mv010`, `IC/mv020` 13.3 Mbps, `IC/MV070`, `IC/MV080` 9.9 Mbps, `mv200` 11.1 Mbps) use compressed ASF payloads; files mix single- and multi-payload packets with padding; all 32 have `preroll = 3000 ms`, EC `0x82`, `has_b_frames = 0`, mixed 44.1/48 kHz audio; real-phone single-threaded WASM speed on 13.3 Mbps is tight. | TS ASF demuxer explicitly implements single-payload + padding, multi-payload, compressed payload unpacking (`repLen == 1`), `3000 ms` preroll subtraction, and Simple Index lookup, verified packet-for-packet against `ffprobe` on all 32 files. Decode-only FFmpeg 7.0.2 WASM (`libavcodec`+`libavutil`, no `ASYNCIFY`/`swscale`/`swresample`) + GPU `Yuv420pMovieShader` + `> 100 ms` skip-to-next-keyframe catch-up + one-time `AUTO` mid-file 30-frame HD benchmark (`avg > 25 ms || p95 > 33 ms` → automatic SD `mvNN1.pak` twin). M3 Integration & Verification hard gate (`avg <= 15 ms`, `p95 <= 30 ms` on x86_64 headless Chrome). |
 | 4 | **Android `CapacitorHttp` Rejects WebDAV `PROPFIND`/`MKCOL` & Redirect Leakage** | `HttpURLConnection` in `@capacitor/android` rejects custom WebDAV verbs and lacks safe redirect suppression for `Authorization` headers. | Replace `CapacitorHttp` completely with `Wa2Native.httpRequest` (Android OkHttp, iOS `URLSession` delegate) enforcing `followRedirects = false` by default (hard-forbidden on credential headers), HTTPS-only (cleartext only `localhost`/`127.0.0.1`/`10.0.2.2`), `maxResponseBytes`, and zero header/body logging; allow `<= 5` HTTPS-only credential-free redirects only on `downloadFile` and Android APK downloads. |
