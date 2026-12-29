@@ -77,10 +77,13 @@ export const ServiceAccountJwt: ServiceAccountJwtApi = {
     const pk = str(root, 'private_key');
     if (pk === null) throw new AiException('AUTH', Wa2I18n.s.errSaMissingPrivateKey);
     if (!pk.includes('PRIVATE KEY')) throw new AiException('AUTH', Wa2I18n.s.errSaNotPem);
+    const tokenUri = str(root, 'token_uri')?.trim() || DEFAULT_TOKEN_URI;
+    // The signed assertion is posted to token_uri: never send it over cleartext / odd schemes.
+    if (!/^https:\/\/[^/?#\s@]+(?:[/?#]|$)/i.test(tokenUri)) throw new AiException('AUTH', Wa2I18n.s.errSaTokenUriNotHttps);
     return {
       clientEmail: email,
       privateKeyPem: pk,
-      tokenUri: str(root, 'token_uri') ?? DEFAULT_TOKEN_URI,
+      tokenUri,
       projectId: str(root, 'project_id'),
       privateKeyId: str(root, 'private_key_id'),
     };

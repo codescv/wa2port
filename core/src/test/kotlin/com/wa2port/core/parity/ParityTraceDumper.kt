@@ -1,12 +1,18 @@
 package com.wa2port.core.parity
 
 import com.wa2port.core.TestAssets
+import com.wa2port.core.engine.ChoiceOption
 import com.wa2port.core.engine.EngineEvent
-import com.wa2port.core.engine.HeadlessRunner
+import com.wa2port.core.engine.JSON
 import com.wa2port.core.engine.SaveData
+import com.wa2port.core.engine.SkipMode
+import com.wa2port.core.engine.StageState
 import com.wa2port.core.engine.SystemData
 import com.wa2port.core.engine.Wa2Engine
 import com.wa2port.core.script.ScenarioStore
+import com.wa2port.core.script.WaitState
+import com.wa2port.core.text.TextLang
+import java.security.MessageDigest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -55,7 +61,7 @@ class ParityTraceDumper {
         for (scene in scenes) {
             val engine = Wa2Engine(assets, store, SystemData())
             var step = 0
-            val runner = HeadlessRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
+            val runner = ParityRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
             val ok = engine.start(scene)
             val lines = if (ok) runner.run(maxLines = Int.MAX_VALUE, maxFrames = 2_000_000, stayIn = scene) else 0
             writeTrace(File(sceneDir, "$scene.ndjson"), scene, ok, lines, engine, runner)
@@ -66,18 +72,28 @@ class ParityTraceDumper {
             for (seed in 0 until 3) {
                 val engine = Wa2Engine(assets, store, SystemData())
                 var step = 0
-                val runner = HeadlessRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else (k + seed) % opts.size }
+                val runner = ParityRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else (k + seed) % opts.size }
                 val ok = engine.start(start)
                 val lines = if (ok) runner.run(maxLines = 4000, maxFrames = 4_000_000) else 0
                 writeTrace(File(storyDir, "${start}_seed$seed.ndjson"), start, ok, lines, engine, runner)
             }
+        }
+        // Skip-mode story run: SkipMode.ALL from 1001, recording every auto-advanced message.
+        run {
+            val engine = Wa2Engine(assets, store, SystemData())
+            engine.skipMode = SkipMode.ALL
+            var step = 0
+            val runner = ParityRunner(engine, 16, recordAutoAdvanced = true) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
+            val ok = engine.start("1001")
+            val lines = if (ok) runner.run(maxLines = 4000, maxFrames = 4_000_000) else 0
+            writeTrace(File(storyDir, "1001_skipAll.ndjson"), "1001", ok, lines, engine, runner)
         }
         // Scene replay slots 1..24.
         val replayDir = File(dir, "replay").apply { mkdirs() }
         for (slot in 1..24) {
             val engine = Wa2Engine(assets, store, SystemData())
             var step = 0
-            val runner = HeadlessRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
+            val runner = ParityRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
             val ok = engine.startReplay(slot)
             val lines = if (ok) runner.run(maxLines = 3000, maxFrames = 3_000_000) else 0
             writeTrace(File(replayDir, "slot_%02d.ndjson".format(slot)), "replay$slot", ok, lines, engine, runner)
@@ -87,7 +103,7 @@ class ParityTraceDumper {
         for ((scene, n) in CHECKPOINTS) {
             val engine = Wa2Engine(assets, store, SystemData())
             var step = 0
-            val runner = HeadlessRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
+            val runner = ParityRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
             if (!engine.start(scene)) continue
             runner.run(maxLines = n, maxFrames = 2_000_000)
             val save = engine.save(null).copy(timestamp = 0L)
@@ -116,7 +132,7 @@ class ParityTraceDumper {
     ) {
         val engine = Wa2Engine(assets, store, SystemData())
         var step = 0
-        val runner = HeadlessRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
+        val runner = ParityRunner(engine, 16) { opts -> val k = step++; if (opts.isEmpty()) 0 else k % opts.size }
         engine.load(save)
         val lines = runner.run(maxLines = 50, maxFrames = 2_000_000)
         writeTrace(file, label, true, lines, engine, runner)
@@ -124,7 +140,7 @@ class ParityTraceDumper {
 
     // ------------------------------------------------------------------------------------------
 
-    private fun writeTrace(file: File, label: String, ok: Boolean, lines: Int, engine: Wa2Engine, runner: HeadlessRunner) {
+    private fun writeTrace(file: File, label: String, ok: Boolean, lines: Int, engine: Wa2Engine, runner: ParityRunner) {
         val sb = StringBuilder()
         fun emit(obj: Map<String, JsonElement>) {
             sb.append(JsonObject(obj).toString()).append('\n')
@@ -137,6 +153,7 @@ class ParityTraceDumper {
                     "speakerJp" to s(t.speakerJp), "speakerCn" to s(t.speakerCn), "jp" to s(t.jp), "cn" to s(t.cn),
                     "voice" to s(t.voice), "bg" to s(t.bg), "cg" to s(t.cg),
                     "sprites" to JsonArray(t.sprites.map { s(it) }), "lut" to s(t.lut),
+                    "stageSha256" to s(t.stageSha256),
                 ),
             )
         }
@@ -182,5 +199,102 @@ class ParityTraceDumper {
         val CHECKPOINTS: List<Pair<String, Int>> = listOf(
             "1001" to 30, "1002" to 80, "1012" to 120, "2001" to 40, "2031" to 150, "3001" to 60,
         )
+    }
+}
+
+/** One recorded stop: `HeadlessRunner.TraceLine` + SHA-256 of the canonical `StageState` JSON. */
+data class ParityTraceLine(
+    val scene: String,
+    val lineNo: Int,
+    val speakerJp: String,
+    val speakerCn: String,
+    val jp: String,
+    val cn: String,
+    val voice: String?,
+    val bg: String?,
+    val cg: String?,
+    val sprites: List<String>,
+    val lut: String?,
+    val stageSha256: String,
+)
+
+/**
+ * Line-for-line copy of `HeadlessRunner.run` (kept here so `core/src/main` stays untouched) that
+ * additionally hashes the full stage at every recorded stop and can record messages that skip mode
+ * advances automatically. Mirrors `packages/engine/src/engine/headless-runner.ts`.
+ */
+class ParityRunner(
+    val engine: Wa2Engine,
+    private val frameMs: Long = 16,
+    private val recordAutoAdvanced: Boolean = false,
+    private val chooser: (List<ChoiceOption>) -> Int = { 0 },
+) {
+    val trace = ArrayList<ParityTraceLine>()
+    val events = ArrayList<EngineEvent>()
+    val choicesSeen = ArrayList<List<String>>()
+    val scenesVisited = LinkedHashSet<String>()
+
+    fun run(maxLines: Int = Int.MAX_VALUE, maxFrames: Int = 2_000_000, stayIn: String? = null): Int {
+        var frames = 0
+        var lines = 0
+        while (frames < maxFrames) {
+            val w = engine.update(frameMs)
+            frames++
+            scenesVisited += engine.scene
+            events += engine.drainEvents()
+            if (stayIn != null && !engine.scene.equals(stayIn, true) && engine.scene != "") {
+                if (!engine.scene.lowercase().startsWith("catch")) break
+            }
+            when (w) {
+                WaitState.Click -> {
+                    if (engine.willAutoAdvance) {
+                        if (recordAutoAdvanced) {
+                            record()
+                            lines++
+                            if (lines >= maxLines) return lines
+                        }
+                        continue
+                    }
+                    record()
+                    lines++
+                    if (lines >= maxLines) return lines
+                    engine.advance()
+                }
+                WaitState.Choice -> {
+                    choicesSeen += engine.choices.map { engine.plain(it.jp, TextLang.JP) }
+                    engine.choose(chooser(engine.choices).coerceIn(0, (engine.choices.size - 1).coerceAtLeast(0)))
+                }
+                is WaitState.Movie -> engine.movieFinished()
+                WaitState.Ended -> break
+                else -> {}
+            }
+        }
+        return lines
+    }
+
+    private fun record() {
+        val l = engine.currentLine ?: return
+        val st = engine.stage
+        trace += ParityTraceLine(
+            scene = l.ref.scene,
+            lineNo = l.ref.lineNo,
+            speakerJp = engine.plain(l.speakerJp, TextLang.JP),
+            speakerCn = engine.plain(l.speakerCn, TextLang.CN),
+            jp = engine.plain(l.jp, TextLang.JP),
+            cn = engine.plain(l.cn, TextLang.CN),
+            voice = l.ref.voice?.file,
+            bg = st.bg,
+            cg = st.cg,
+            sprites = st.sprites.map { it.image },
+            lut = st.lut,
+            stageSha256 = stageSha256(st),
+        )
+    }
+
+    companion object {
+        fun stageSha256(stage: StageState): String {
+            val bytes = JSON.encodeToString(StageState.serializer(), stage).toByteArray(Charsets.UTF_8)
+            return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        }
     }
 }

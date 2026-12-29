@@ -7,7 +7,55 @@ import { utf8Length } from '../util/kt.js';
 /** Port of `DiagnosticLogTest.kt` + Zero-Leak Logging Rule tests for bridge payloads. */
 const iso = (s: string): number => Date.parse(s);
 
+/** Fake credential shapes, assembled at runtime so source scanners never see a literal token. */
+const FAKE = {
+  ya29: ['ya', '29.', 'a0FakeAccessTokenValue'].join(''),
+  refresh: ['1', '//', '0gFakeRefreshTokenValue'].join(''),
+  openai: ['sk', '-proj-', 'FAKEFAKEFAKEFAKEFAKE'].join(''),
+  gocspx: ['GOC', 'SPX-', 'FakeClientSecret'].join(''),
+};
+
 describe('DiagnosticLogRedactor', () => {
+  it('covers v2 camelCase secret keys and bare credential shapes (idempotent)', () => {
+    const cases: Array<[string, string]> = [
+      [`{"openaiApiKey":"${FAKE.openai}"}`, '{"openaiApiKey":"<redacted>"}'],
+      ['{"openAIApiKey":"zzz"}', '{"openAIApiKey":"<redacted>"}'],
+      ['{"geminiApiKey":"plainvalue"}', '{"geminiApiKey":"<redacted>"}'],
+      ['{"vertexAccessToken":"abc.def"}', '{"vertexAccessToken":"<redacted>"}'],
+      ['{"accessToken":"x1","refreshToken":"x2","idToken":"x3"}', '{"accessToken":"<redacted>","refreshToken":"<redacted>","idToken":"<redacted>"}'],
+      ['{"clientSecret":"cs","webdavPassword":"pw","codeVerifier":"cv"}', '{"clientSecret":"<redacted>","webdavPassword":"<redacted>","codeVerifier":"<redacted>"}'],
+      ['{"privateKey":"k","vertexServiceAccountJson":"{}","webdavCredentialsJson":"{}"}', '{"privateKey":"<redacted>","vertexServiceAccountJson":"<redacted>","webdavCredentialsJson":"<redacted>"}'],
+      ['geminiApiKey=plainvalue webdavPassword: hunter2', 'geminiApiKey=<redacted> webdavPassword: <redacted>'],
+      [`clientSecret="q1" refreshToken='q2'`, `clientSecret="<redacted>" refreshToken='<redacted>'`],
+      ['err\\nclientSecret=abc', 'err\\nclientSecret=<redacted>'],
+      ['code_verifier=abcdef&assertion=xyz', 'code_verifier=<redacted>&assertion=<redacted>'],
+      ['https://h/t?code_verifier=abc&client_assertion=def&ok=1', 'https://h/t?code_verifier=<redacted>&client_assertion=<redacted>&ok=1'],
+      ['{"private_key":"-----BEGIN PRIVATE KEY-----\\nMIIE\\n-----END PRIVATE KEY-----\\n"}', '{"private_key":"<redacted>"}'],
+      ['{"session_token":"abc","vertex_access_token":"def"}', '{"session_token":"<redacted>","vertex_access_token":"<redacted>"}'],
+      [`auth ${FAKE.ya29} done`, 'auth <redacted> done'],
+      [`rt ${FAKE.refresh} done`, 'rt <redacted> done'],
+      [`k ${FAKE.openai} done`, 'k <redacted> done'],
+      [`cs ${FAKE.gocspx} done`, 'cs <redacted> done'],
+      ['jwt eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJ4In0.c2lnbmF0dXJl end', 'jwt <redacted> end'],
+      ['pem -----BEGIN PRIVATE KEY-----\nMIIEvQIB\nAAAA\n-----END PRIVATE KEY----- tail', 'pem -----BEGIN PRIVATE KEY-----<redacted>-----END PRIVATE KEY----- tail'],
+      ['pem -----BEGIN RSA PRIVATE KEY-----\nMIIEtruncated', 'pem -----BEGIN RSA PRIVATE KEY-----<redacted>'],
+    ];
+    for (const [input, expected] of cases) {
+      const once = DiagnosticLogRedactor.redact(input);
+      expect(once, input).toBe(expected);
+      expect(DiagnosticLogRedactor.redact(once), input).toBe(once);
+    }
+    // Non-secrets stay readable.
+    for (const keep of ['runpassword=keep', '{"tokenUri":"https://oauth2.example.com/token"}', 'tokens=12 keyId=3', '{"model":"gemini-3.8-flash"}', 'skip-ahead sk-short']) {
+      expect(DiagnosticLogRedactor.redact(keep), keep).toBe(keep);
+    }
+    // Linear on long identifier-like runs.
+    const long = 'a'.repeat(20_000) + 'Password=x';
+    const t0 = Date.now();
+    DiagnosticLogRedactor.redact(long);
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+
   it('scrubs all secret classes and is strictly idempotent', () => {
     const cases: Array<[string, string]> = [
       ['WIFI:T:WPA;S:HomeNet;P:sup3r\\;pass;H:false;;', 'WIFI:T:WPA;S:HomeNet;P:<redacted>;H:false;;'],

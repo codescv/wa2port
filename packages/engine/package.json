@@ -18,7 +18,8 @@
   "scripts": {
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "parity": "node ../../scripts/golden-parity.mjs"
   },
   "dependencies": {
     "fflate": "^0.8.3"

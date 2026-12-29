@@ -167,6 +167,19 @@ describe('AiEndpoints', () => {
     expect(AiSettings.isConfigured(S({ geminiApiKey: '\u200B\uFEFF' }))).toBe(false);
   });
 
+  it('vertexLocation outside [a-z0-9-] is rejected and never reaches the hostname', () => {
+    for (const bad of ['evil.example.com/x?', 'us-central1.attacker', 'US-CENTRAL1', 'a@b', 'x:443']) {
+      const s = copy(vtx, { vertexLocation: bad });
+      expect(AiSettings.validationError(s), bad).not.toBeNull();
+      expect(AiSettings.isConfigured(s)).toBe(false);
+      const u = url(s);
+      expect(u.startsWith('https://aiplatform.googleapis.com/'), u).toBe(true);
+      expect(u).toContain('/locations/global/');
+    }
+    expect(AiSettings.isConfigured(copy(vtx, { vertexLocation: ' asia-northeast1 ' }))).toBe(true);
+    expect(AiSettings.isConfigured(copy(vtx, { vertexLocation: '' }))).toBe(true);
+  });
+
   it('openai-compatible provider requires a base URL and uses Bearer auth', () => {
     const o = S({ providerType: PROVIDER_OPENAI_COMPATIBLE, openaiApiKey: 'OK', model: 'gpt-x' });
     expect(AiSettings.isConfigured(o)).toBe(false);

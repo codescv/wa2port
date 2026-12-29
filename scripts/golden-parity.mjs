@@ -125,17 +125,46 @@ const store = new E.ScenarioStore(assets);
 console.log(`[parity] assets indexed in ${Date.now() - t0} ms; ${store.sceneNames.length} scenes`);
 
 // ------------------------------------------------------------------------------------- TS dumper
+// The Kotlin VM calls Math.random() directly (not injectable), so parity is only deterministic
+// while the runs never execute the RNG opcode. Count TS calls and fail the run if any happen.
+let randomCalls = 0;
+const countingRandom = () => {
+  randomCalls++;
+  return Math.random();
+};
+
 function newEngine() {
-  return new E.Wa2Engine(assets, { store, system: new E.SystemDataImpl(), clock: () => 0 });
+  return new E.Wa2Engine(assets, { store, system: new E.SystemDataImpl(), clock: () => 0, random: countingRandom });
 }
 
-function runner(engine, seed = 0) {
+function runner(engine, seed = 0, recordAutoAdvanced = false) {
   let step = 0;
-  return new E.HeadlessRunner(engine, 16, (opts) => {
-    const k = step++;
-    return opts.length === 0 ? 0 : (k + seed) % opts.length;
-  });
+  return new E.HeadlessRunner(
+    engine,
+    16,
+    (opts) => {
+      const k = step++;
+      return opts.length === 0 ? 0 : (k + seed) % opts.length;
+    },
+    recordAutoAdvanced,
+  );
 }
+
+/** Text-free fingerprint of the WA2 install: SHA-256 over sorted `relative/path:size` entries. */
+function assetFingerprint(root) {
+  const entries = [];
+  const walk = (dir, rel) => {
+    for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+      const r = rel ? `${rel}/${d.name}` : d.name;
+      if (d.isDirectory()) walk(path.join(dir, d.name), r);
+      else if (d.isFile()) entries.push(`${r.toLowerCase()}:${fs.statSync(path.join(dir, d.name)).size}`);
+    }
+  };
+  walk(root, '');
+  entries.sort();
+  return createHash('sha256').update(entries.join('\n')).digest('hex');
+}
+const fingerprint = assetFingerprint(resourceDir);
 
 function traceText(label, ok, lines, engine, r) {
   const out = [];
@@ -188,6 +217,15 @@ for (const start of ['1001', '2001']) {
     const lines = ok ? r.run(4000, 4_000_000) : 0;
     writeFile(path.join(tsDir, 'story', `${start}_seed${seed}.ndjson`), traceText(start, ok, lines, engine, r));
   }
+}
+{
+  // Skip-mode story run: skipMode 'ALL' from 1001, recording every auto-advanced message.
+  const engine = newEngine();
+  engine.skipMode = 'ALL';
+  const r = runner(engine, 0, true);
+  const ok = engine.start('1001');
+  const lines = ok ? r.run(4000, 4_000_000) : 0;
+  writeFile(path.join(tsDir, 'story', '1001_skipAll.ndjson'), traceText('1001', ok, lines, engine, r));
 }
 for (let slot = 1; slot <= 24; slot++) {
   const engine = newEngine();
@@ -320,6 +358,10 @@ for (const start of ['1001', '2001']) {
     storyRows.push({ run: `${start}_seed${seed}`, lineCount: ts.lineCount, traceSha256: ts.traceSha256 });
   }
 }
+{
+  const ts = compareGroup('story', path.join('story', '1001_skipAll.ndjson'), '1001/skipAll');
+  storyRows.push({ run: '1001_skipAll', lineCount: ts.lineCount, traceSha256: ts.traceSha256 });
+}
 const replayRows = [];
 for (let slot = 1; slot <= 24; slot++) {
   const rel = path.join('replay', `slot_${String(slot).padStart(2, '0')}.ndjson`);
@@ -396,9 +438,10 @@ if (!flag('--no-crossload') && haveKotlin) {
 
 // ------------------------------------------------------------------------------------- manifest
 const manifest = {
-  schema: 1,
+  schema: 2,
   generator: 'scripts/golden-parity.mjs',
   note: 'Hash-only parity manifest (SHA-256 of normalized NDJSON traces). Contains no game text.',
+  assetFingerprint: fingerprint,
   sceneCount: sceneRows.length,
   totals: {
     lines: sceneRows.reduce((a, r) => a + r.lineCount, 0),
@@ -411,20 +454,35 @@ const manifest = {
 };
 
 let manifestMismatch = [];
+let manifestChecked = 0;
+let manifestSkipped = null;
 if (fs.existsSync(manifestPath) && !flag('--write-manifest')) {
   const committed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  const byScene = new Map(committed.scenes.map((r) => [r.scene, r]));
-  for (const r of sceneRows) {
-    const c = byScene.get(r.scene);
-    if (!c || c.traceSha256 !== r.traceSha256) manifestMismatch.push(r.scene);
+  if (committed.assetFingerprint && committed.assetFingerprint !== fingerprint) {
+    // Hashes include per-install details (missing assets, engine log), so another asset set is
+    // not comparable: report and skip instead of failing.
+    manifestSkipped = `asset fingerprint ${fingerprint.slice(0, 12)} != manifest ${String(committed.assetFingerprint).slice(0, 12)}`;
+  } else {
+    const check = (group, rows, keyOf) => {
+      const committedRows = committed[group] ?? [];
+      const byKey = new Map(committedRows.map((r) => [String(keyOf(r)), r]));
+      for (const r of rows) {
+        manifestChecked++;
+        const c = byKey.get(String(keyOf(r)));
+        if (!c || c.traceSha256 !== r.traceSha256) manifestMismatch.push(`${group}:${keyOf(r)}`);
+      }
+      if (committedRows.length !== rows.length) manifestMismatch.push(`${group} count ${committedRows.length} != ${rows.length}`);
+    };
+    check('scenes', sceneRows, (r) => r.scene);
+    check('story', storyRows, (r) => r.run);
+    check('replay', replayRows, (r) => r.slot);
   }
-  if (committed.scenes.length !== sceneRows.length) manifestMismatch.push(`count ${committed.scenes.length} != ${sceneRows.length}`);
 }
 
 const allIdentical = haveKotlin && ['scenes', 'story', 'replay', 'crossload'].every((g) => report[g].diffs.length === 0);
 if (flag('--write-manifest')) {
-  if (!allIdentical) {
-    console.error('[parity] refusing to write manifest: Kotlin goldens missing or diffs present');
+  if (!allIdentical || rawSaveExact !== rawSaveTotal || totalUnknown > 0 || totalUnhandled > 0 || randomCalls > 0) {
+    console.error('[parity] refusing to write manifest: Kotlin goldens missing, diffs present, or a pass criterion failed');
   } else {
     fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
@@ -441,7 +499,10 @@ const summary = {
   rawSaveJsonByteExact: `${rawSaveExact}/${rawSaveTotal}`,
   unknownOps: totalUnknown,
   unhandledOps: totalUnhandled,
+  randomCalls,
+  manifestChecked,
   manifestMismatches: manifestMismatch.length,
+  manifestSkipped,
   totals: manifest.totals,
 };
 writeFile(path.join(outDir, 'report.json'), JSON.stringify({ summary, report }, null, 2));
@@ -449,5 +510,12 @@ console.log('[parity] summary', JSON.stringify(summary));
 for (const g of Object.keys(report)) for (const d of report[g].diffs.slice(0, 10)) console.log(`[parity] DIFF ${g}: ${d}`);
 if (manifestMismatch.length) console.log(`[parity] manifest mismatches: ${manifestMismatch.slice(0, 10).join(', ')}`);
 await assets.close();
-const failed = (haveKotlin && !allIdentical) || manifestMismatch.length > 0 || totalUnknown > 0;
+if (manifestSkipped) console.log(`[parity] manifest check skipped: ${manifestSkipped}`);
+const failed =
+  (haveKotlin && !allIdentical) ||
+  (haveKotlin && rawSaveExact !== rawSaveTotal) ||
+  manifestMismatch.length > 0 ||
+  totalUnknown > 0 ||
+  totalUnhandled > 0 ||
+  randomCalls > 0;
 process.exit(failed ? 1 : 0);

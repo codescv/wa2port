@@ -666,6 +666,7 @@ export interface Wa2Strings {
   readonly errAiMissingOpenAiBaseUrl: string;
   readonly errAiMissingVertexExpressKey: string;
   readonly errAiMissingVertexProject: string;
+  readonly errAiInvalidVertexLocation: string;
   readonly errAiMissingVertexToken: string;
   readonly errAiMissingVertexSaJson: string;
   readonly errAiCleartextWarning: string;
@@ -674,6 +675,8 @@ export interface Wa2Strings {
   readonly errSaMissingEmail: string;
   readonly errSaMissingPrivateKey: string;
   readonly errSaNotPem: string;
+  readonly errSaTokenUriNotHttps: string;
+  readonly errPackBlockTooLarge: string;
   readonly errSaPkcs1NotSupported: string;
   readonly errSaBadBase64Pem: string;
   errSaCannotImportKey(detail: string): string;

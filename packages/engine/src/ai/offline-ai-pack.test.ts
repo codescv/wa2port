@@ -6,6 +6,7 @@ import {
   PackEntries,
   READING_HIRAGANA,
   memoryPackSource,
+  zlibDeflate,
   type PackChunk,
   type PackEntry,
   type TokenRef,
@@ -231,6 +232,27 @@ describe('OfflineAiPack', () => {
     }
     p.close();
     expect((await OfflineAiPack.readMeta(memoryPackSource(f))).packVersion).toBe('v1');
+  });
+
+  it('oversized per-block rawLen is rejected before allocation', async () => {
+    const f = writePack([entryFor()], []);
+    const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
+    const idxPos = 16 + dv.getInt32(12);
+    const rawLen = dv.getInt32(idxPos);
+    const compLen = dv.getInt32(idxPos + 4);
+    const rawIndex = PackCodec.inflate(f.subarray(idxPos + 8, idxPos + 8 + compLen), rawLen).slice();
+    // Last int32 of the index = decompressed size of the (single) block.
+    new DataView(rawIndex.buffer).setInt32(rawIndex.length - 4, OfflineAiPack.MAX_BLOCK_RAW_BYTES + 1);
+    const comp = zlibDeflate(rawIndex);
+    const out = new Uint8Array(idxPos + 8 + comp.length + (f.length - (idxPos + 8 + compLen)));
+    out.set(f.subarray(0, idxPos));
+    const odv = new DataView(out.buffer);
+    odv.setInt32(idxPos, rawIndex.length);
+    odv.setInt32(idxPos + 4, comp.length);
+    out.set(comp, idxPos + 8);
+    out.set(f.subarray(idxPos + 8 + compLen), idxPos + 8 + comp.length);
+    await expect(open(out)).rejects.toThrow();
+    expect(OfflineAiPack.MAX_BLOCK_RAW_BYTES).toBe(16 * 1024 * 1024);
   });
 
   it('duplicate hashes are rejected by writer', () => {

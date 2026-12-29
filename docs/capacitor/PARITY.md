@@ -16,14 +16,20 @@ playthrough and emit one NDJSON trace:
 
 | Phase | Scope | Determinism |
 |---|---|---|
-| **Scenes** | each scene standalone, `stayIn = scene`, until the scene ends / leaves | `chooser = step % n`, 16 ms frames, `random = 0` |
-| **Story** | multi-scene playthroughs from `1001` and `2001` (3 chooser seeds each) | same |
+| **Scenes** | each scene standalone, `stayIn = scene`, until the scene ends / leaves | `chooser = step % n`, 16 ms frames, engine clock `0` |
+| **Story** | multi-scene playthroughs from `1001` and `2001` (3 chooser seeds each), plus one `skipMode = ALL` run from `1001` that records every auto-advanced message | same |
 | **Replay** | Scene Replay slots `1..24` through the `9999.bnr` dispatcher | same |
 | **Cross-load** | Kotlin save → TS load + 50 lines → TS save → Kotlin load + 50 lines (incl. iOS-shaped saves) | same |
 
-Each trace record is one of `meta`, `line` (JP/CN plain text, speaker, voice, `LineRef`),
+Each trace record is one of `meta`, `line` (JP/CN plain text, speaker, voice, `LineRef`, plus
+`stageSha256` — the SHA-256 of the **full canonical `StageState`** at that stop: sprite
+position/scale/brightness/order, transitions, tints, flashes, calendar card, BMP layers…),
 `event` (the `EngineEvent` stream), `choice`, `system` (`SystemData` JSON), `save`
 (checkpoint `SaveData` JSON) and `stats` (statement count, unknown / unhandled opcode histogram).
+
+**Randomness**: neither engine is seeded — the legacy Kotlin VM calls `Math.random()` directly.
+Parity is deterministic because none of these runs executes the RNG opcode; the harness counts
+TypeScript RNG calls (`randomCalls` in the summary) and fails the run if any occur.
 
 **Normalization** (`scripts/golden-parity.mjs`): every record is re-serialized with sorted object
 keys (`system` / `save` JSON payloads are parsed and canonicalized too) so that only semantic
@@ -33,31 +39,41 @@ differences count. In addition, the raw `SaveData` JSON strings are compared **b
 
 ## Pass criteria
 
-* 0 unknown opcodes and 0 unhandled opcodes in every scene.
-* 100 % identical normalized traces for all 187 scenes, all story seeds, all 24 replay slots and
-  every cross-load hop.
-* Raw `SaveData` JSON byte-identical for every checkpoint.
-* Without Kotlin goldens (e.g. after M3), every TS scene hash must match the committed manifest.
+All of the following make `scripts/golden-parity.mjs` exit non-zero:
+
+* any unknown opcode, any unhandled opcode, or any RNG call;
+* with Kotlin goldens: any normalized-trace difference (187 scenes, 7 story runs, 24 replay
+  slots, every cross-load hop) or any raw `SaveData` JSON that is not byte-identical;
+* without Kotlin goldens (after M3): any scene, story **or** replay `traceSha256` that differs
+  from the committed manifest.
+
+**Asset fingerprint**: the hashes cover per-install details (e.g. the `missingAssets` list and the
+engine log), so they are only comparable on the same WA2 asset set. The manifest stores
+`assetFingerprint` (SHA-256 over the sorted `relative/path:size` list of the install — no file
+contents, no text). On an install with a different fingerprint the manifest comparison is
+reported as skipped instead of failing; the opcode / RNG gates still apply.
 
 ## Latest result
 
 | Check | Result |
 |---|---|
 | Scenes (normalized traces identical) | **187 / 187** |
-| Story playthroughs | **6 / 6** |
+| Story playthroughs (incl. `skipMode = ALL`) | **7 / 7** |
 | Scene Replay slots | **24 / 24** |
 | Bidirectional SaveData cross-load | **18 / 18** |
-| Raw SaveData JSON byte-exact | **235 / 235** |
-| Unknown / unhandled opcodes | **0 / 0** |
+| Raw SaveData JSON byte-exact | **236 / 236** |
+| Unknown / unhandled opcodes, RNG calls | **0 / 0, 0** |
+| Manifest-mode hashes checked (scenes + story + replay) | **218 / 218** |
 | Totals (scene phase) | 94 151 dialogue lines, 1 205 420 statements |
 
-## Manifest schema (`scene-manifest.json`, schema 1)
+## Manifest schema (`scene-manifest.json`, schema 2)
 
 ```jsonc
 {
-  "schema": 1,
+  "schema": 2,
   "generator": "scripts/golden-parity.mjs",
   "note": "Hash-only parity manifest …",
+  "assetFingerprint": "…",      // SHA-256 of the sorted install listing (paths + sizes)
   "sceneCount": 187,
   "totals": { "lines": 0, "statements": 0, "unknownOps": 0 },
   "scenes": [
@@ -71,7 +87,7 @@ differences count. In addition, the raw `SaveData` JSON strings are compared **b
       "systemSha256": "…"         // SystemData snapshot records only
     }
   ],
-  "story": [ { "run": "1001_seed0", "lineCount": 0, "traceSha256": "…" } ],
+  "story": [ { "run": "1001_seed0", "lineCount": 0, "traceSha256": "…" }, /* … */ { "run": "1001_skipAll", … } ],
   "replay": [ { "slot": 1, "lineCount": 0, "traceSha256": "…" } ]
 }
 ```
@@ -90,6 +106,8 @@ export WA2_PARITY_DIR=$PWD/resource/parity      # gitignored (default)
 
 # TS-only check against the committed manifest (works without core/ and without a JDK):
 scripts/dev-env.sh node scripts/golden-parity.mjs
+# (same via the package script)
+scripts/dev-env.sh pnpm --filter @wa2port/engine parity
 
 # Full Kotlin-vs-TS comparison (regenerates Kotlin goldens first):
 JAVA_HOME=/path/to/jdk21 ANDROID_HOME=/path/to/Android/Sdk \
@@ -100,7 +118,7 @@ JAVA_HOME=… ANDROID_HOME=… scripts/dev-env.sh node scripts/golden-parity.mjs
 ```
 
 Flags: `--resource <dir>`, `--out <dir>`, `--kotlin`, `--write-manifest` (refused unless Kotlin
-goldens are present and every trace is identical), `--no-crossload`. The script exits `0` and
+goldens are present and every pass criterion holds), `--no-crossload`. The script exits `0` and
 prints `SKIP` when no WA2 install is found, so CI without game data stays green. The vitest
 real-asset suites (`archive`, `image`, `scenario`, `vm`, `gallery`, `deck-layout`,
 `furigana-pack`, `ai-pack-corpus`, `qa-verification`) skip the same way when
@@ -111,11 +129,19 @@ real-asset suites (`archive`, `image`, `scenario`, `vm`, `gallery`, `deck-layout
 The Kotlin side is produced by a **temporary** JUnit dumper,
 `core/src/test/kotlin/com/wa2port/core/parity/ParityTraceDumper.kt` (env-gated by
 `WA2_PARITY_OUT`; a no-op in the regular `:core:test` run). It is deleted together with `core/` in
-M3. To regenerate fresh goldens later, check out the last commit that still contains `core/` and
-the dumper in a temporary worktree and point the harness at it:
+M3. **Before** the commit that deletes `core/`, tag the last commit that still contains `core/`
+and the dumper so it stays reachable even if branches are squashed (and push the tag together
+with the release branch):
 
 ```bash
-git worktree add /tmp/wa2-legacy <last-commit-with-core-and-dumper>   # e.g. the M2 engine merge
+git tag -a wa2port-parity-golden-v2 <last-commit-with-core> -m "Kotlin :core + ParityTraceDumper (parity goldens)"
+```
+
+To regenerate fresh goldens later, check out that tag in a temporary worktree and point the
+harness at it:
+
+```bash
+git worktree add /tmp/wa2-legacy wa2port-parity-golden-v2
 ( cd /tmp/wa2-legacy && JAVA_HOME=… ANDROID_HOME=… \
     WA2_ROOT="$WA2_RESOURCE_DIR" WA2_PARITY_OUT="$WA2_PARITY_DIR" WA2_PARITY_MODE=golden \
     ./gradlew --offline :core:test --tests com.wa2port.core.parity.ParityTraceDumper --rerun-tasks )
@@ -124,7 +150,14 @@ git worktree remove /tmp/wa2-legacy
 ```
 
 The Kotlin `:core` sources are identical to the pre-migration baseline `c4b8dc5`; the dumper only
-adds the test file above.
+adds the test file above (including `ParityRunner`, a line-for-line copy of `HeadlessRunner.run`
+that also hashes the stage and can record skipped messages, so `core/src/main` stays untouched).
+
+## Web platform floor
+
+`packages/engine/src/diag/log-redactor.ts` compiles regexes with lookbehind and Unicode property
+escapes (`\p{L}`) at import time. The native WebView floors (Android WebView 91+, iOS 17+)
+support both; on the Web this means Safari **16.4+** (older Safari fails at engine import).
 
 ## Provenance of generated tables
 

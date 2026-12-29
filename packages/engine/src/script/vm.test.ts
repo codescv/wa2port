@@ -123,6 +123,34 @@ describe.skipIf(!TestAssets.available)('LSCR VM + engine (real WA2 install)', ()
   });
   const engine = () => new Wa2Engine(assets, { store });
 
+  it('load() tolerates huge backlog / pendingChoices arrays (no spread RangeError)', () => {
+    const e = engine();
+    expect(e.start('1001')).toBe(true);
+    new HeadlessRunner(e).run(5, 2_000_000, '1001');
+    const save = e.save(null);
+    const ref = save.backlog[0]!;
+    const huge = { ...save, backlog: Array.from({ length: 300_000 }, () => ref), pendingChoices: Array.from({ length: 300_000 }, () => 1) };
+    const e2 = engine();
+    expect(() => e2.load(huge)).not.toThrow();
+    expect(e2.backlog.length).toBe(Wa2Engine.BACKLOG_MAX);
+  });
+
+  it('skip mode ALL auto-advances and the runner can record skipped stops with stage hashes', () => {
+    const e = engine();
+    e.skipMode = 'ALL';
+    expect(e.start('1001')).toBe(true);
+    const r = new HeadlessRunner(e, 16, () => 0, true);
+    const n = r.run(40, 2_000_000, '1001');
+    expect(n).toBe(40);
+    expect(r.trace.every((l) => /^[0-9a-f]{64}$/.test(l.stageSha256))).toBe(true);
+    expect(new Set(r.trace.map((l) => l.stageSha256)).size).toBeGreaterThan(1);
+    // Without recording, skip mode never stops on a message.
+    const e2 = engine();
+    e2.skipMode = 'ALL';
+    e2.start('1001');
+    expect(new HeadlessRunner(e2).run(40, 200_000, '1001')).toBe(0);
+  });
+
   it('IC prologue 1001 produces paired bilingual lines and stage state', () => {
     const e = engine();
     expect(e.start('1001')).toBe(true);

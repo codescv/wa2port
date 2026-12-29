@@ -42,6 +42,15 @@ describe('ServiceAccountJwt', () => {
     }
   });
 
+  it('token_uri must be https', async () => {
+    const base = JSON.parse(fx.saJson());
+    for (const bad of ['http://oauth2.googleapis.com/token', 'ftp://x/y', 'javascript:alert(1)', 'https://user@evil.example/t', 'https:///nohost']) {
+      expect((await rejectsWith(() => ServiceAccountJwt.parse(JSON.stringify({ ...base, token_uri: bad })))).code, bad).toBe('AUTH');
+    }
+    expect(ServiceAccountJwt.parse(JSON.stringify({ ...base, token_uri: undefined })).tokenUri).toBe('https://oauth2.googleapis.com/token');
+    expect(ServiceAccountJwt.parse(JSON.stringify({ ...base, token_uri: 'https://tok.example.com:8443/t' })).tokenUri).toBe('https://tok.example.com:8443/t');
+  });
+
   it('PEM parsing', async () => {
     const der = ServiceAccountJwt.pemToDer(fx.pem().replace(/\n/g, '\\n'));
     expect(Array.from(der)).toEqual(Array.from(fx.pkcs8));

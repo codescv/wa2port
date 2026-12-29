@@ -135,7 +135,7 @@ flowchart LR
     PC["PC 端 WA2 资产目录<br/>(*.pak, mv*0.pak, IC/*)"]
     APK["app-debug.apk"]
     ADB["adb install / adb push"]
-    subgraph Device["Android 设备 / ACID 模拟器"]
+    subgraph Device["Android 设备 / 模拟器"]
         APP["com.wa2port.android"]
         PATH1["1. 自定义路径 (Settings / SAF 导入)"]
         PATH2["2. /sdcard/Android/data/com.wa2port.android/files/wa2"]
@@ -150,7 +150,7 @@ flowchart LR
 
 ### 5.1 连接模拟器或真机
 
-在 Google Cloudtop 环境下，推荐使用 ACID Android 15 (`API 35`, `x86_64`) 模拟器，或通过 `adb connect` 连接已启动的实例：
+在 Linux 工作站环境下，推荐使用 Android 15 (`API 35`, `x86_64`) 模拟器，或通过 `adb connect` 连接已启动的实例：
 
 ```bash
 # 查看已连接设备

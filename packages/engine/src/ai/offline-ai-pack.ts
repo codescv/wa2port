@@ -782,6 +782,8 @@ export class OfflineAiPack {
   static readonly FORMAT_VERSION = 1;
   static readonly ENTRIES_PER_BLOCK = 64;
   static readonly BLOCK_CACHE = 4;
+  /** Upper bound of one decompressed block (real packs use ~64 entries ≈ tens of KiB). */
+  static readonly MAX_BLOCK_RAW_BYTES = 16 * 1024 * 1024;
   static readonly MODEL_PREFIX = 'offline-pack:';
   /** Fixed release asset name. */
   static readonly FILE_NAME = 'wa2-ai-pack-v1.wa2ai';
@@ -1078,6 +1080,8 @@ export class OfflineAiPack {
       bcl[b] = readInt();
       brl[b] = readInt();
       if (!(bo[b]! >= 0 && bcl[b]! >= 0 && bo[b]! + bcl[b]! <= src.size)) throw new Error(Wa2I18n.s.errPackBlockOutOfBounds(b));
+      // Bound the per-block inflate buffer (local `.wa2ai` imports are untrusted input).
+      if (!(brl[b]! >= 0 && brl[b]! <= OfflineAiPack.MAX_BLOCK_RAW_BYTES)) throw new Error(Wa2I18n.s.errPackBlockTooLarge);
     }
     const entryCount = hc;
     if (entryCount > bc * per) throw new Error('entry count exceeds blocks');
