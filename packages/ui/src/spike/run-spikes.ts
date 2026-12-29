@@ -230,9 +230,12 @@ export async function runRangeFetchSpikes(
       end = fileSize - 1;
       const rangeHeader = `bytes=${start}-${end}`;
 
-      const res = await fetch(target.probeUrl, {
+      const useQueryRange = getPlatformName() === 'android';
+      const rangeUrl = useQueryRange ? `${target.probeUrl}?start=${start}&end=${end}` : target.probeUrl;
+      const rangeHeaders: Record<string, string> = useQueryRange ? {} : { Range: rangeHeader };
+      const res = await fetch(rangeUrl, {
         method: 'GET',
-        headers: { Range: rangeHeader },
+        headers: rangeHeaders,
         cache: 'no-store',
       });
       const contentRange = res.headers.get('content-range') ?? '';
@@ -252,9 +255,11 @@ export async function runRangeFetchSpikes(
       }
 
       // Main-thread 1-byte EOF cross-check.
-      const resLast = await fetch(target.probeUrl, {
+      const lastUrl = useQueryRange ? `${target.probeUrl}?start=${end}&end=${end}` : target.probeUrl;
+      const lastHeaders: Record<string, string> = useQueryRange ? {} : { Range: `bytes=${end}-${end}` };
+      const resLast = await fetch(lastUrl, {
         method: 'GET',
-        headers: { Range: `bytes=${end}-${end}` },
+        headers: lastHeaders,
         cache: 'no-store',
       });
       const lastBuf = new Uint8Array(await resLast.arrayBuffer());

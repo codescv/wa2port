@@ -387,6 +387,16 @@ final class Wa2AssetRangeHandler {
         }
 
         String rangeHeader = findHeaderCaseInsensitive(request.getRequestHeaders(), "Range");
+        if (rangeHeader == null || rangeHeader.trim().isEmpty()) {
+            // Query-param range fallback (?start=<n>&end=<m>) bypasses Android WebView's
+            // AndroidStreamReaderURLLoader Range/skip/32-bit available() limits on >2 GiB files
+            // while still returning HTTP 206 + Content-Range backed by 64-bit FileChannel seeking.
+            String qStart = url.getQueryParameter("start");
+            String qEnd = url.getQueryParameter("end");
+            if (qStart != null && !qStart.trim().isEmpty()) {
+                rangeHeader = "bytes=" + qStart.trim() + "-" + (qEnd != null ? qEnd.trim() : "");
+            }
+        }
         return serveFileRange(target, method, rangeHeader);
     }
 
@@ -473,6 +483,11 @@ final class Wa2AssetRangeHandler {
             byte[] one = new byte[1];
             int n = read(one, 0, 1);
             return n <= 0 ? -1 : (one[0] & 0xFF);
+        }
+
+        @Override
+        public int available() throws IOException {
+            return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, remaining));
         }
 
         @Override
