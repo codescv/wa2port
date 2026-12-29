@@ -43,12 +43,14 @@ export * from './image/amp-lut.js';
 
 // ---- engine
 export * from './engine/stage-state.js';
+// `ReadTracker` / `SystemData` are frozen contract interfaces (engine/types.ts); the concrete
+// Kotlin-equivalent classes are exported as `*Impl` so the contract names stay intact.
 export {
   DEFAULT_AUDIO,
   GFLAG_COUNT,
-  ReadTracker,
+  ReadTracker as ReadTrackerImpl,
   SaveDataCodec,
-  SystemData,
+  SystemData as SystemDataImpl,
   decodeSaveData,
   loopKeys,
   loopsWith,

@@ -126,7 +126,7 @@ console.log(`[parity] assets indexed in ${Date.now() - t0} ms; ${store.sceneName
 
 // ------------------------------------------------------------------------------------- TS dumper
 function newEngine() {
-  return new E.Wa2Engine(assets, { store, system: new E.SystemData(), clock: () => 0 });
+  return new E.Wa2Engine(assets, { store, system: new E.SystemDataImpl(), clock: () => 0 });
 }
 
 function runner(engine, seed = 0) {
