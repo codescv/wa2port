@@ -172,12 +172,22 @@ final class ApkUpdaterSupport {
      */
     void validateAllowedUrl(URL url) {
         Wa2HttpPolicy.validateUrl(url.toString());
-        if (!allowInsecureLoopback) {
-            String protocol = url.getProtocol() != null ? url.getProtocol().toLowerCase(Locale.ROOT) : "";
-            String urlHost = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
-            if ("http".equals(protocol) && !Wa2HttpPolicy.LOCAL_CLEARTEXT_HOSTS.contains(urlHost)) {
-                throw new SecurityException("Refusing non-HTTPS APK update URL scheme: " + protocol);
-            }
+        String protocol = url.getProtocol() != null ? url.getProtocol().toLowerCase(Locale.ROOT) : "";
+        String urlHost = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
+        if (allowInsecureLoopback
+            && "http".equals(protocol)
+            && Wa2HttpPolicy.LOCAL_CLEARTEXT_HOSTS.contains(urlHost)) {
+            return;
+        }
+        if (!"https".equals(protocol)) {
+            throw new SecurityException("Refusing non-HTTPS APK update URL scheme: " + protocol);
+        }
+        int port = url.getPort();
+        if (port != -1 && port != 443) {
+            throw new SecurityException("Refusing non-443 APK update port: " + port);
+        }
+        if (!ALLOWED_HOSTS.contains(urlHost)) {
+            throw new SecurityException("Refusing APK update URL on untrusted host: " + urlHost);
         }
     }
 

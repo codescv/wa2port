@@ -8,9 +8,22 @@ import Foundation
 ///   `x-goog-api-key`, `api-key`, `x-api-key`, `Cookie`, `Proxy-Authorization`) are present.
 /// - Refuses HTTPS -> HTTP redirect downgrades and caps credential-free redirects at 5 hops.
 public enum Wa2HttpPolicy {
+  public static let minTimeoutMs = 1_000
   public static let defaultTimeoutMs = 60_000
+  public static let maxTimeoutMs = 300_000
   public static let defaultMaxResponseBytes = 33_554_432  // 32 MiB
+  public static let maxAllowedResponseBytes = 67_108_864  // 64 MiB hard ceiling
   public static let maxRedirects = 5
+
+  public static func clampTimeoutMs(_ requested: Int) -> Int {
+    guard requested > 0 else { return defaultTimeoutMs }
+    return min(maxTimeoutMs, max(minTimeoutMs, requested))
+  }
+
+  public static func clampMaxResponseBytes(_ requested: Int) -> Int {
+    guard requested > 0 else { return defaultMaxResponseBytes }
+    return min(maxAllowedResponseBytes, requested)
+  }
 
   public static let localCleartextHosts: Set<String> = [
     "localhost",

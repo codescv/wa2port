@@ -11,6 +11,7 @@ import {
   type WindowMode,
 } from '@wa2port/engine';
 import { DEFAULT_SETTINGS_V2, type PlatformServices, type SettingsV2 } from './contracts.js';
+import { isLegacyMigrationComplete } from './legacy-migration.js';
 
 export const SETTINGS_FILE_NAME = 'settings.json';
 export const TEXT_SPEED_INSTANT = 120;
@@ -122,6 +123,7 @@ export function normalizeAiProviderConfig(
 export function normalizeSettingsV2(raw: Record<string, unknown> | undefined | null): {
   settings: SettingsV2;
   needsPersist: boolean;
+  hadRawSecrets: boolean;
 } {
   const src = raw && typeof raw === 'object' ? raw : {};
   const d = DEFAULT_SETTINGS_V2;
@@ -219,13 +221,20 @@ export function normalizeSettingsV2(raw: Record<string, unknown> | undefined | n
       typeof src.webGoogleClientId === 'string' ? src.webGoogleClientId.trim() : d.webGoogleClientId,
   };
 
-  return { settings, needsPersist };
+  return { settings, needsPersist, hadRawSecrets };
 }
 
 /** Ensures zero secret keys are ever serialized into `settings.json`. */
 export function serializeSettingsV2(settings: SettingsV2): string {
   const { settings: clean } = normalizeSettingsV2(settings as unknown as Record<string, unknown>);
   return `${JSON.stringify(clean, null, 2)}\n`;
+}
+
+export interface SettingsLoadOptions {
+  /** Skip writing normalized settings back to disk during `load()`. */
+  readonly skipAutoPersist?: boolean;
+  /** Set true when `runLegacyMigrationIfNeeded()` reported an error so legacy secrets are never stripped. */
+  readonly migrationFailed?: boolean;
 }
 
 export class SettingsStore {
@@ -237,13 +246,23 @@ export class SettingsStore {
     this.relPath = relPath;
   }
 
-  async load(): Promise<SettingsV2> {
+  async load(options?: SettingsLoadOptions): Promise<SettingsV2> {
     const raw = await this.platform.readTextFile(this.relPath);
     if (!raw) return DEFAULT_SETTINGS_V2;
     try {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
-      const { settings, needsPersist } = normalizeSettingsV2(parsed);
-      if (needsPersist) {
+      const { settings, needsPersist, hadRawSecrets } = normalizeSettingsV2(parsed);
+      let allowAutoPersist =
+        needsPersist && !options?.skipAutoPersist && !options?.migrationFailed;
+      if (allowAutoPersist && this.platform.capabilities.platform !== 'web') {
+        // On native platforms, never overwrite legacy settings.json (which may still hold
+        // unmigrated plaintext ai.* keys) until migration_v2.json confirms completion.
+        const migrated = await isLegacyMigrationComplete(this.platform);
+        if (!migrated && (hadRawSecrets || needsPersist)) {
+          allowAutoPersist = false;
+        }
+      }
+      if (allowAutoPersist) {
         await this.save(settings);
       }
       return settings;

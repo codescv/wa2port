@@ -87,15 +87,12 @@ public class MainActivity extends BridgeActivity {
             );
         }
         otaReadyConfirmed.set(!otaLaunch.needsConfirmation);
-        if (otaLaunch.needsConfirmation) {
-            otaReadyCallback = () -> {
-                otaReadyConfirmed.set(true);
-                mainHandler.post(otaWatchdog::disarm);
-            };
-            Wa2PortOtaRuntime.setOnAppReadyCallback(otaReadyCallback);
-        } else {
-            Wa2PortOtaRuntime.setOnAppReadyCallback(null);
-        }
+        otaReadyCallback = () -> {
+            otaReadyConfirmed.set(true);
+            mainHandler.post(otaWatchdog::disarm);
+            Wa2PortOtaRuntime.triggerPassiveSyncOnce(getApplicationContext());
+        };
+        Wa2PortOtaRuntime.setOnAppReadyCallback(otaReadyCallback);
 
         super.onCreate(savedInstanceState);
 
@@ -172,6 +169,8 @@ public class MainActivity extends BridgeActivity {
                     .build();
             });
             ViewCompat.requestApplyInsets(decorView);
+            // Match native v1.4.23 immersive full-screen default on launch.
+            setImmersiveMode(true);
         }
 
         if (getBridge() != null) {
@@ -188,23 +187,30 @@ public class MainActivity extends BridgeActivity {
             });
             if (getBridge().getWebView() != null) {
                 WebView webView = getBridge().getWebView();
-                getBridge().setWebViewClient(new BridgeWebViewClient(getBridge()) {
-                    @Override
-                    public WebResourceResponse shouldInterceptRequest(
-                        WebView view,
-                        WebResourceRequest request
-                    ) {
-                        WebResourceResponse custom = interceptLocalRequest(request);
-                        if (custom != null) {
-                            return custom;
-                        }
-                        return super.shouldInterceptRequest(view, request);
-                    }
-                });
-                installGuardedServiceWorkerClient();
                 webView.postDelayed(this::syncSafeAreaCssVars, 150);
                 webView.postDelayed(this::syncSafeAreaCssVars, 600);
             }
+        }
+    }
+
+    @Override
+    protected void load() {
+        super.load();
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().setWebViewClient(new BridgeWebViewClient(getBridge()) {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(
+                    WebView view,
+                    WebResourceRequest request
+                ) {
+                    WebResourceResponse custom = interceptLocalRequest(request);
+                    if (custom != null) {
+                        return custom;
+                    }
+                    return super.shouldInterceptRequest(view, request);
+                }
+            });
+            installGuardedServiceWorkerClient();
         }
     }
 

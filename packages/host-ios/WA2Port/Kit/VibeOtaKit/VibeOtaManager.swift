@@ -91,6 +91,7 @@ public struct VibeOtaSyncResult: Equatable, Sendable {
 /// machine, security checks, and rollback semantics of Android `VibeOtaManager`.
 public final class VibeOtaManager: @unchecked Sendable {
   public static let maxUnconfirmedBootAttempts = 2
+  public static let passiveSyncThrottleMs: Int64 = 6 * 60 * 60 * 1000
   public static let progressEmitIntervalSeconds: TimeInterval = 0.1
   private static let stateFileName = "ota-state.json"
   private static let bundlesDirName = "bundles"
@@ -107,6 +108,7 @@ public final class VibeOtaManager: @unchecked Sendable {
 
   private var state: VibeOtaState
   private var launchPrepared = false
+  private var passiveSyncClaimedThisLaunch = false
   private var runningOtaDir: URL?
   private var runningVersion: String
   private var syncInFlight = false
@@ -366,6 +368,30 @@ public final class VibeOtaManager: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return buildStatusLocked()
+  }
+
+  /// Claims the one-per-launch throttled passive OTA sync window (`>= throttleMs` since
+  /// `state.lastPassiveSyncAtMs`) and persists the timestamp atomically.
+  public func tryClaimPassiveSyncWindow(
+    nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+    throttleMs: Int64 = VibeOtaManager.passiveSyncThrottleMs
+  ) -> Bool {
+    lock.withLock {
+      if passiveSyncClaimedThisLaunch {
+        return false
+      }
+      let effectiveThrottle = max(0, throttleMs)
+      if let last = state.lastPassiveSyncAtMs, last > 0, nowMs >= last,
+        (nowMs - last) < effectiveThrottle
+      {
+        passiveSyncClaimedThisLaunch = true
+        return false
+      }
+      passiveSyncClaimedThisLaunch = true
+      state.lastPassiveSyncAtMs = nowMs
+      persistQuietlyLocked()
+      return true
+    }
   }
 
   public func resetToBundled() {

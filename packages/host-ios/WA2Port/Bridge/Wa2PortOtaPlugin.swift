@@ -58,7 +58,6 @@ public final class Wa2PortOtaPlugin: CapacitorPlugin {
   public override var promiseMethods: [String] {
     [
       "getStatus",
-      "checkAndDownload",
       "applyPendingUpdate",
       "confirmBootHealthy",
       "resetToBundled",
@@ -89,30 +88,10 @@ public final class Wa2PortOtaPlugin: CapacitorPlugin {
     case "getStatus":
       call.resolve(Self.otaStatusDict(manager.getStatus()))
 
-    case "checkAndDownload":
-      let mgr = manager
-      Task {
-        let res = await mgr.sync()
-        let mapped: String
-        switch res.status {
-        case .staged:
-          mapped = "downloaded"
-        case .incompatibleBridge:
-          mapped = "requires-native-update"
-        case .error:
-          mapped = "error"
-        default:
-          mapped = "up-to-date"
-        }
-        var out: [String: Any] = ["status": mapped]
-        if let latest = res.latestVersion { out["webVersion"] = latest }
-        if let err = res.error { out["error"] = err }
-        call.resolve(out)
-      }
-
     case "applyPendingUpdate":
-      let applied = manager.getStatus().pendingVersion != nil
-      call.resolve(["applied": applied])
+      // Staged iOS OTA bundles take effect on the next cold launch (not hot-applied in-process).
+      let hasPending = manager.getStatus().pendingVersion != nil
+      call.resolve(["applied": false, "pendingOnNextLaunch": hasPending])
 
     case "confirmBootHealthy":
       _ = manager.notifyAppReady()

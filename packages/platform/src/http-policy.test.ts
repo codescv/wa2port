@@ -161,5 +161,30 @@ describe('http-policy & transports', () => {
     await expect(
       transport.send({ method: 'GET', url: 'https://example.com/fail' }),
     ).rejects.toThrow(/<redacted>/);
+
+    // Removes AbortSignal listener in finally so signals never leak listeners.
+    let added = 0;
+    let removed = 0;
+    const fakeSignal = {
+      aborted: false,
+      addEventListener() {
+        added += 1;
+      },
+      removeEventListener() {
+        removed += 1;
+      },
+    } as unknown as AbortSignal;
+    await transport.send({ method: 'GET', url: 'https://example.com/ok' }, fakeSignal);
+    expect(added).toBe(1);
+    expect(removed).toBe(1);
+
+    // Web transport handles opaqueredirect explicitly (never silently status 0).
+    const opaqueResp = { type: 'opaqueredirect', status: 0, headers: new Headers() } as Response;
+    const webTransport = createWebHttpTransport(async () => opaqueResp);
+    const blocked = await webTransport.send({ method: 'GET', url: 'https://example.com/r' });
+    expect(blocked.status).toBe(302);
+    await expect(
+      webTransport.send({ method: 'GET', url: 'https://example.com/r', followRedirects: true }),
+    ).rejects.toThrow(/Opaque redirect/i);
   });
 });

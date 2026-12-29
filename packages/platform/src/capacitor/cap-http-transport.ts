@@ -32,13 +32,11 @@ export function createCapacitorHttpTransport(native: Pick<Wa2NativePlugin, 'http
         }
       }
 
+      let onAbort: (() => void) | null = null;
       const abortPromise = signal
         ? new Promise<never>((_resolve, reject) => {
-            signal.addEventListener(
-              'abort',
-              () => reject(new DOMException('Request aborted', 'AbortError')),
-              { once: true },
-            );
+            onAbort = () => reject(new DOMException('Request aborted', 'AbortError'));
+            signal.addEventListener('abort', onAbort, { once: true });
           })
         : null;
 
@@ -58,6 +56,10 @@ export function createCapacitorHttpTransport(native: Pick<Wa2NativePlugin, 'http
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') throw err;
         throw new Error(redactSecrets(err instanceof Error ? err.message : String(err)));
+      } finally {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
       }
 
       const lowerHeaders: Record<string, string> = {};

@@ -42,6 +42,15 @@ public class Wa2AssetRangeHandlerTest {
         Wa2AssetRangeHandler.ByteRange oob =
             Wa2AssetRangeHandler.parseRangeHeader("bytes=" + size + "-", size);
         assertEquals(Wa2AssetRangeHandler.ByteRange.KIND_UNSATISFIABLE, oob.kind);
+
+        // RFC 9110 §14.1.1: invalid range (last < first) and multi-range fall back to 200 full.
+        Wa2AssetRangeHandler.ByteRange inverted =
+            Wa2AssetRangeHandler.parseRangeHeader("bytes=5-3", size);
+        assertEquals(Wa2AssetRangeHandler.ByteRange.KIND_FULL, inverted.kind);
+
+        Wa2AssetRangeHandler.ByteRange multi =
+            Wa2AssetRangeHandler.parseRangeHeader("bytes=0-3,5-8", size);
+        assertEquals(Wa2AssetRangeHandler.ByteRange.KIND_FULL, multi.kind);
     }
 
     @Test

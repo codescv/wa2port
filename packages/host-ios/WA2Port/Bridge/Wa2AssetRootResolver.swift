@@ -24,6 +24,9 @@ public final class Wa2AssetRootResolver: @unchecked Sendable {
   private let lock = NSLock()
   private let defaults: UserDefaults
   private var accessedBookmarkURL: URL?
+  private var cachedActiveRoot: ResolvedRoot?
+  private var hasCachedActiveRoot = false
+  private var cachedAllowedRoots: [URL]?
 
   public init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
@@ -39,16 +42,22 @@ public final class Wa2AssetRootResolver: @unchecked Sendable {
     return docs.appendingPathComponent("wa2", isDirectory: true)
   }
 
-  /// Creates `Documents/wa2` and `Documents/ai_pack` so users can drop files via the iOS Files app.
+  /// Creates `Documents/wa2` so users can drop game files via the iOS Files app.
   public static func ensureSandboxFolders() {
     let fm = FileManager.default
     let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
     try? fm.createDirectory(
       at: docs.appendingPathComponent("wa2", isDirectory: true),
       withIntermediateDirectories: true)
-    try? fm.createDirectory(
-      at: docs.appendingPathComponent("ai_pack", isDirectory: true),
-      withIntermediateDirectories: true)
+  }
+
+  /// Clears cached active and allowed asset roots (called after folder import or bookmark changes).
+  public func invalidateCache() {
+    lock.lock()
+    cachedActiveRoot = nil
+    hasCachedActiveRoot = false
+    cachedAllowedRoots = nil
+    lock.unlock()
   }
 
   @discardableResult
@@ -60,6 +69,7 @@ public final class Wa2AssetRootResolver: @unchecked Sendable {
         options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
     else { return false }
     defaults.set(data, forKey: Self.bookmarkKey)
+    invalidateCache()
     return true
   }
 
@@ -90,42 +100,75 @@ public final class Wa2AssetRootResolver: @unchecked Sendable {
 
   public func releaseBookmarkAccess() {
     lock.lock()
-    defer { lock.unlock() }
     accessedBookmarkURL?.stopAccessingSecurityScopedResource()
     accessedBookmarkURL = nil
+    cachedActiveRoot = nil
+    hasCachedActiveRoot = false
+    cachedAllowedRoots = nil
+    lock.unlock()
   }
 
   /// Allowlist of roots permitted for `/_wa2_asset_/` Range serving: `Documents/wa2` plus any active
-  /// security-scoped bookmark URL.
-  public func allowedAssetRoots() -> [URL] {
+  /// security-scoped bookmark URL. Cached in memory until `invalidateCache()`.
+  public func allowedAssetRoots(refresh: Bool = false) -> [URL] {
+    if !refresh {
+      lock.lock()
+      let cached = cachedAllowedRoots
+      lock.unlock()
+      if let cached { return cached }
+    }
     var roots: [URL] = []
     if let bookmarked = resolveBookmarkURL() {
       roots.append(bookmarked.resolvingSymlinksInPath())
     }
     roots.append(Self.documentsGameDir.resolvingSymlinksInPath())
+    lock.lock()
+    cachedAllowedRoots = roots
+    lock.unlock()
     return roots
   }
 
   /// Resolves active root in priority order: bookmarked folder -> `Documents/wa2`.
   /// Prefers a full WA2 install (`script.pak` / `ck-gal.pak`); falls back to a non-empty folder
   /// so M0 spike probes (e.g. `spike_sparse.bin`) work before full game data import.
-  public func resolveActiveRoot() -> ResolvedRoot? {
+  /// Cached in memory to avoid disk enumeration / UserDefaults work on hot Range requests.
+  public func resolveActiveRoot(refresh: Bool = false) -> ResolvedRoot? {
+    if !refresh {
+      lock.lock()
+      let hit = hasCachedActiveRoot
+      let cached = cachedActiveRoot
+      lock.unlock()
+      if hit { return cached }
+    }
+
     let bookmarked = resolveBookmarkURL()
     let docs = Self.documentsGameDir
+    let resolved: ResolvedRoot?
 
     if let bookmarked, isValidWa2Dir(bookmarked) {
-      return ResolvedRoot(url: bookmarked, source: "bookmark", displayLabel: bookmarked.lastPathComponent)
+      resolved = ResolvedRoot(
+        url: bookmarked, source: "bookmark", displayLabel: bookmarked.lastPathComponent)
+    } else if isValidWa2Dir(docs) {
+      resolved = ResolvedRoot(url: docs, source: "documents", displayLabel: "Documents/wa2")
+    } else if let bookmarked, hasAnyFile(bookmarked) {
+      resolved = ResolvedRoot(
+        url: bookmarked, source: "bookmark", displayLabel: bookmarked.lastPathComponent)
+    } else if hasAnyFile(docs) {
+      resolved = ResolvedRoot(url: docs, source: "documents", displayLabel: "Documents/wa2")
+    } else {
+      resolved = nil
     }
-    if isValidWa2Dir(docs) {
-      return ResolvedRoot(url: docs, source: "documents", displayLabel: "Documents/wa2")
-    }
-    if let bookmarked, hasAnyFile(bookmarked) {
-      return ResolvedRoot(url: bookmarked, source: "bookmark", displayLabel: bookmarked.lastPathComponent)
-    }
-    if hasAnyFile(docs) {
-      return ResolvedRoot(url: docs, source: "documents", displayLabel: "Documents/wa2")
-    }
-    return nil
+
+    var roots: [URL] = []
+    if let bookmarked { roots.append(bookmarked.resolvingSymlinksInPath()) }
+    roots.append(docs.resolvingSymlinksInPath())
+
+    lock.lock()
+    cachedActiveRoot = resolved
+    hasCachedActiveRoot = (resolved != nil)
+    cachedAllowedRoots = roots
+    lock.unlock()
+    return resolved
   }
 
   /// Resolves a relative `/_wa2_asset_/<relPath>` file inside the active root, enforcing symlink

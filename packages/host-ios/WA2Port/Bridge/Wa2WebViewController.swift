@@ -32,6 +32,7 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
         dataRoot: FileManager.default.temporaryDirectory.appendingPathComponent("WA2Port"))
     }
     let assetRoots = Wa2AssetRootResolver()
+    Wa2LegacyMigrator.migrateLegacyAiPackIfNeeded(dataRoot: filesystem.dataRoot)
     let resolvedOtaManager =
       otaManager
       ?? Wa2PortOtaConfig.makeManager(otaRoot: Wa2PortOtaConfig.defaultOtaRoot(dataRoot: dataRoot))
@@ -57,6 +58,12 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
 
     self.ota.onDisarmWatchdog = { [weak self] in
       self?.otaWatchdog.disarm()
+    }
+    self.ota.onAppReady = {
+      guard resolvedOtaManager.tryClaimPassiveSyncWindow() else { return }
+      Task.detached(priority: .utility) {
+        _ = await resolvedOtaManager.sync()
+      }
     }
     self.otaWatchdog.bindRollback(manager: resolvedOtaManager) { [weak self] rb in
       self?.applyOtaRollback(rb)
@@ -101,7 +108,9 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
     webView.scrollView.alwaysBounceVertical = false
     webView.allowsBackForwardNavigationGestures = false
     webView.allowsLinkPreview = false
-    if #available(iOS 16.4, *) { webView.isInspectable = true }
+    #if DEBUG
+      if #available(iOS 16.4, *) { webView.isInspectable = true }
+    #endif
     webView.uiDelegate = bridge
     webView.navigationDelegate = bridge
     bridge.webView = webView

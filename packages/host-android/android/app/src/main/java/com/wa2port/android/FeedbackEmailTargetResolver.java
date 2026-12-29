@@ -1,6 +1,7 @@
 package com.wa2port.android;
 
 import androidx.annotation.Nullable;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -44,6 +45,35 @@ final class FeedbackEmailTargetResolver {
         "com.coloros.",
         "com.heytap."
     );
+
+    /**
+     * Validates and percent-encodes a single {@code mailto:} recipient address, rejecting
+     * query/fragment/header-injection characters ({@code ?}, {@code &}, {@code #}, whitespace, CR/LF).
+     */
+    @Nullable
+    static String sanitizeMailtoRecipient(@Nullable String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 254) return null;
+        int at = trimmed.indexOf('@');
+        if (at <= 0 || at != trimmed.lastIndexOf('@') || at == trimmed.length() - 1) return null;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x20 || c == 0x7F || c == '?' || c == '&' || c == '#' || c == ',' || c == ';') {
+                return null;
+            }
+        }
+        String local = trimmed.substring(0, at);
+        String domain = trimmed.substring(at + 1);
+        if (!domain.contains(".") || domain.startsWith(".") || domain.endsWith(".")) return null;
+        try {
+            String encLocal = URLEncoder.encode(local, "UTF-8").replace("+", "%20");
+            String encDomain = URLEncoder.encode(domain, "UTF-8").replace("+", "%20");
+            return encLocal + "@" + encDomain;
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     static final class ResolvedActivity {
         final String packageName;

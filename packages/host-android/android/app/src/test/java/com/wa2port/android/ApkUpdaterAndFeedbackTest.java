@@ -51,7 +51,20 @@ public class ApkUpdaterAndFeedbackTest {
         })) {
             String base = server.baseUrl();
             File updatesDir = tmp.newFolder("updates");
-            ApkUpdaterSupport support = new ApkUpdaterSupport();
+            ApkUpdaterSupport strictSupport = new ApkUpdaterSupport();
+            // Enforce ALLOWED_HOSTS: untrusted HTTPS hosts rejected; GitHub release hosts accepted.
+            assertThrows(
+                SecurityException.class,
+                () -> strictSupport.validateAllowedUrl(new java.net.URL("https://evil.example.com/wa2port.apk"))
+            );
+            strictSupport.validateAllowedUrl(
+                new java.net.URL("https://github.com/codescv/wa2port/releases/download/v2.0.0/wa2port-v2.0.0-release.apk")
+            );
+            strictSupport.validateAllowedUrl(
+                new java.net.URL("https://objects.githubusercontent.com/some-asset")
+            );
+
+            ApkUpdaterSupport support = new ApkUpdaterSupport(true);
             ApkUpdaterSupport.DownloadResult res = support.downloadAndVerifyApk(
                 updatesDir,
                 base + "/wa2port-v2.0.0-release.apk",
@@ -131,6 +144,12 @@ public class ApkUpdaterAndFeedbackTest {
         assertEquals("com.fsck.k9", multi.get(0).packageName);
         assertEquals(FeedbackEmailTargetResolver.ACTION_SEND_MULTIPLE, multi.get(0).action);
         assertEquals("*/*", multi.get(0).mimeType);
+
+        // Mailto recipient sanitization blocks query/header injection.
+        assertEquals("user@example.com", FeedbackEmailTargetResolver.sanitizeMailtoRecipient(" user@example.com "));
+        assertNull(FeedbackEmailTargetResolver.sanitizeMailtoRecipient("user@example.com?cc=evil@example.com"));
+        assertNull(FeedbackEmailTargetResolver.sanitizeMailtoRecipient("user@example.com&bcc=evil@example.com"));
+        assertNull(FeedbackEmailTargetResolver.sanitizeMailtoRecipient("bad\r\n@example.com"));
     }
 
     private static byte[] buildFakeApkBytes() throws Exception {

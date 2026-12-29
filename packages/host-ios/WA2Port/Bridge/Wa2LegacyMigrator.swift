@@ -13,8 +13,23 @@ import Foundation
 /// Never mutates Keychain, UserDefaults, or files during `legacyExport`.
 /// Never logs exported secrets or settings payloads.
 public enum Wa2LegacyMigrator {
-  public static let legacyAiKeychainService = "com.wa2port.ios.ai"
-  public static let legacySyncKeychainService = "com.wa2port.ios.gdrive-sync"
+  private static var bundleIdPrefix: String {
+    let raw = (Bundle.main.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return raw.isEmpty ? "com.wa2port.ios" : raw
+  }
+
+  public static var legacyAiKeychainService: String {
+    bundleIdPrefix + ".ai"
+  }
+
+  public static var legacySyncKeychainService: String {
+    bundleIdPrefix + ".gdrive-sync"
+  }
+
+  public static let legacyAiPackFiles: [String] = [
+    "wa2-ai-pack-v1.wa2ai",
+    "pack-info.json",
+  ]
 
   public static let legacyAiKeys: [String] = [
     "geminiApiKey",
@@ -182,6 +197,45 @@ public enum Wa2LegacyMigrator {
     ]
   }
 
+  /// Carries over legacy iOS v1.4.33 offline AI pack files (`Documents/ai_pack/`) into
+  /// `dataRoot/ai_pack/` when missing there, so upgraded users do not have to re-download the 36 MB
+  /// `.wa2ai` pack. Safe to call on launch and idempotent.
+  public static func migrateLegacyAiPackIfNeeded(
+    dataRoot: URL,
+    documentsDir: URL? = nil
+  ) {
+    let fm = FileManager.default
+    let docs =
+      documentsDir
+      ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first
+    guard let docs else { return }
+    let legacyDir = docs.appendingPathComponent("ai_pack", isDirectory: true)
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: legacyDir.path, isDirectory: &isDir), isDir.boolValue else {
+      return
+    }
+    let destDir = dataRoot.appendingPathComponent("ai_pack", isDirectory: true)
+    for fileName in legacyAiPackFiles {
+      let src = legacyDir.appendingPathComponent(fileName)
+      guard fm.fileExists(atPath: src.path) else { continue }
+      let dst = destDir.appendingPathComponent(fileName)
+      if fm.fileExists(atPath: dst.path) { continue }
+      try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+      do {
+        try fm.moveItem(at: src, to: dst)
+      } catch {
+        // Cross-volume fallback: copy then remove source on success.
+        if (try? fm.copyItem(at: src, to: dst)) != nil {
+          try? fm.removeItem(at: src)
+        }
+      }
+    }
+    // Remove legacy Documents/ai_pack directory only if it is now completely empty.
+    if let remaining = try? fm.contentsOfDirectory(atPath: legacyDir.path), remaining.isEmpty {
+      try? fm.removeItem(at: legacyDir)
+    }
+  }
+
   /// Deletes legacy Keychain items, legacy split AI JSONs, and legacy UserDefaults mirrors AFTER
   /// TS migration Steps 2–5 have verified and committed v2 secrets, settings, and sentinel.
   /// Explicitly KEEPS `wa2port.gameFolderBookmark` active for `Wa2AssetRootResolver`.
@@ -189,6 +243,7 @@ public enum Wa2LegacyMigrator {
     dataRoot: URL,
     defaults: UserDefaults = .standard
   ) {
+    migrateLegacyAiPackIfNeeded(dataRoot: dataRoot)
     for key in legacyAiKeys {
       Wa2KeychainStore.deleteItem(service: legacyAiKeychainService, account: key)
     }

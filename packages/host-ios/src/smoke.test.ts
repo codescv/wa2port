@@ -51,19 +51,38 @@ describe('@wa2port/host-ios config & Swift bridge parity', () => {
       resolve(import.meta.dirname, '../WA2Port/Bridge/Wa2LegacyMigrator.swift'),
       'utf8',
     );
-    expect(migratorSrc).toContain('com.wa2port.ios.ai');
-    expect(migratorSrc).toContain('com.wa2port.ios.gdrive-sync');
+    expect(migratorSrc).toContain('Bundle.main.bundleIdentifier');
+    expect(migratorSrc).toContain('".ai"');
+    expect(migratorSrc).toContain('".gdrive-sync"');
+    expect(migratorSrc).toContain('migrateLegacyAiPackIfNeeded');
     expect(migratorSrc).toContain('extraHeaders');
     expect(migratorSrc).toContain('ai_settings.json');
     expect(migratorSrc).toContain('ai_controller_prefs.json');
     expect(migratorSrc).toContain('wa2.aiTapToAnalyze');
     expect(migratorSrc).toContain('wa2.agentFeedbackEmail');
 
+    // Hard passive-only OTA rule on iOS: zero JS-callable checkAndDownload.
+    const otaPluginSrc = readFileSync(
+      resolve(import.meta.dirname, '../WA2Port/Bridge/Wa2PortOtaPlugin.swift'),
+      'utf8',
+    );
+    expect(otaPluginSrc).not.toContain('checkAndDownload');
+
     const vcSrc = readFileSync(
       resolve(import.meta.dirname, '../WA2Port/Bridge/Wa2WebViewController.swift'),
       'utf8',
     );
     expect(vcSrc).not.toContain('Wa2AndroidUpdater');
+    expect(vcSrc).toContain('ota.onAppReady');
+    expect(vcSrc).toContain('#if DEBUG');
+
+    const bridgeSrc = readFileSync(
+      resolve(import.meta.dirname, '../WA2Port/Bridge/CapacitorBridge.swift'),
+      'utf8',
+    );
+    expect(bridgeSrc).toContain('frameInfo.isMainFrame');
+    expect(bridgeSrc).toContain('CapacitorServer.scheme');
+    expect(bridgeSrc).toContain('CapacitorServer.host');
 
     const schemeSrc = readFileSync(
       resolve(import.meta.dirname, '../WA2Port/Bridge/CapacitorSchemeHandler.swift'),
@@ -74,5 +93,8 @@ describe('@wa2port/host-ios config & Swift bridge parity', () => {
       .filter((line) => !line.trimStart().startsWith('//'))
       .join('\n');
     expect(schemeCodeOnly).not.toContain('Access-Control-Allow-Origin');
+    expect(schemeCodeOnly).toContain('Content-Security-Policy');
+    expect(schemeCodeOnly).toContain('X-Content-Type-Options');
+    expect(schemeCodeOnly).toContain('didFailWithError');
   });
 });

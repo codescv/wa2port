@@ -74,7 +74,7 @@ public final class Wa2NativePlugin: CapacitorPlugin {
     case "getResourceRoot":
       let resolver = assetRoots
       call.runAsync(on: ioQueue) {
-        Self.resourceRootDict(resolver.resolveActiveRoot())
+        Self.resourceRootDict(resolver.resolveActiveRoot(refresh: true))
       }
 
     case "listResources":
@@ -246,6 +246,7 @@ public final class Wa2NativePlugin: CapacitorPlugin {
       let destRoot = Wa2AssetRootResolver.documentsGameDir
       try Self.copyFolderResumably(
         from: pickedURL, to: destRoot, cancelFlag: cancelFlag, emit: emit)
+      resolver.invalidateCache()
       emit("verifying", "Documents/wa2", 1, 1, 0, 0)
       guard Self.containsRequiredPak(destRoot) else {
         throw CapacitorPluginError(
@@ -253,7 +254,7 @@ public final class Wa2NativePlugin: CapacitorPlugin {
           code: "INVALID_GAME_FOLDER")
       }
       emit("done", "Documents/wa2", 1, 1, 0, 0)
-      return Self.resourceRootDict(resolver.resolveActiveRoot())
+      return Self.resourceRootDict(resolver.resolveActiveRoot(refresh: true))
     }
   }
 
@@ -282,9 +283,13 @@ public final class Wa2NativePlugin: CapacitorPlugin {
     let fm = FileManager.default
     try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
 
+    let canonicalSrcRoot = srcRoot.resolvingSymlinksInPath().standardizedFileURL
+    var srcPrefix = canonicalSrcRoot.path
+    if !srcPrefix.hasSuffix("/") { srcPrefix += "/" }
+
     var entries: [(src: URL, rel: String, size: Int64)] = []
     if let enumerator = fm.enumerator(
-      at: srcRoot,
+      at: canonicalSrcRoot,
       includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
       options: [.skipsHiddenFiles])
     {
@@ -296,8 +301,10 @@ public final class Wa2NativePlugin: CapacitorPlugin {
         let values = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values?.isRegularFile == true else { continue }
         guard !shouldSkipImportName(item.lastPathComponent) else { continue }
-        let rel = item.path.replacingOccurrences(of: srcRoot.path + "/", with: "")
-        guard !rel.isEmpty, !rel.contains("..") else { continue }
+        let canonicalItemPath = item.resolvingSymlinksInPath().standardizedFileURL.path
+        guard canonicalItemPath.hasPrefix(srcPrefix) else { continue }
+        let rel = String(canonicalItemPath.dropFirst(srcPrefix.count))
+        guard !rel.isEmpty, !rel.contains(".."), !rel.hasPrefix("/") else { continue }
         let size = Int64(values?.fileSize ?? 0)
         entries.append((item, rel, size))
       }
@@ -466,8 +473,10 @@ public final class Wa2NativePlugin: CapacitorPlugin {
     let headers = parseHeaders(call.options["headers"])
     let bodyBase64 = call.string("bodyBase64")
     let followRedirects = call.bool("followRedirects") ?? false
-    let timeoutMs = call.int("timeoutMs") ?? Wa2HttpPolicy.defaultTimeoutMs
-    let maxBytes = call.int("maxResponseBytes") ?? Wa2HttpPolicy.defaultMaxResponseBytes
+    let timeoutMs = Wa2HttpPolicy.clampTimeoutMs(
+      call.int("timeoutMs") ?? Wa2HttpPolicy.defaultTimeoutMs)
+    let maxBytes = Wa2HttpPolicy.clampMaxResponseBytes(
+      call.int("maxResponseBytes") ?? Wa2HttpPolicy.defaultMaxResponseBytes)
     let client = httpClient
 
     Task.detached(priority: .userInitiated) {

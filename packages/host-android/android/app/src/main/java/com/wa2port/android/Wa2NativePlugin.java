@@ -414,9 +414,12 @@ public class Wa2NativePlugin extends Plugin {
         final boolean followRedirects = Boolean.TRUE.equals(call.getBoolean("followRedirects", false));
         final Integer timeoutObj = call.getInt("timeoutMs");
         final Integer maxBytesObj = call.getInt("maxResponseBytes");
-        final int timeoutMs = timeoutObj != null ? timeoutObj : Wa2HttpPolicy.DEFAULT_TIMEOUT_MS;
-        final int maxBytes =
-            maxBytesObj != null ? maxBytesObj : Wa2HttpPolicy.DEFAULT_MAX_RESPONSE_BYTES;
+        final int timeoutMs = Wa2HttpPolicy.clampTimeoutMs(
+            timeoutObj != null ? timeoutObj : Wa2HttpPolicy.DEFAULT_TIMEOUT_MS
+        );
+        final int maxBytes = Wa2HttpPolicy.clampMaxResponseBytes(
+            maxBytesObj != null ? maxBytesObj : Wa2HttpPolicy.DEFAULT_MAX_RESPONSE_BYTES
+        );
 
         ioExecutor.execute(() -> {
             try {

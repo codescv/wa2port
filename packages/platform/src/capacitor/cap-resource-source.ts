@@ -93,11 +93,18 @@ export class CapacitorResourceSource implements ResourceSource {
     if (offset < 0 || !Number.isSafeInteger(offset)) {
       throw new RangeError(`Invalid readRange offset: ${offset}`);
     }
-    if (length <= 0) return new Uint8Array(0);
+    if (!Number.isFinite(length) || length < 0) {
+      throw new RangeError(`Invalid readRange length: ${length}`);
+    }
+    const clampedLen = Math.trunc(length);
+    if (clampedLen === 0) return new Uint8Array(0);
+    if (!Number.isSafeInteger(offset + clampedLen - 1)) {
+      throw new RangeError(`readRange end exceeds safe integer range: ${offset}+${clampedLen}`);
+    }
     const encoded = encodeRelPath(relPath);
     if (!encoded) throw new Error('Empty resource path');
     const start = offset;
-    const end = offset + Math.trunc(length) - 1;
+    const end = offset + clampedLen - 1;
 
     let resp: Response;
     if (this.kind === 'capacitor-android') {
@@ -119,14 +126,31 @@ export class CapacitorResourceSource implements ResourceSource {
     }
 
     if (resp.status === 416) {
+      await resp.body?.cancel().catch(() => {});
       return new Uint8Array(0);
     }
+    if (resp.status === 200 && offset > 0) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(
+        `Asset range request ignored by host (HTTP 200 for offset=${offset}) for ${relPath}`,
+      );
+    }
     if (resp.status !== 206 && resp.status !== 200) {
+      await resp.body?.cancel().catch(() => {});
       throw new Error(`Asset range fetch failed (HTTP ${resp.status}) for ${relPath}`);
+    }
+    if (resp.status === 200) {
+      const declaredLen = Number(resp.headers.get('content-length'));
+      if (Number.isFinite(declaredLen) && declaredLen > Math.max(clampedLen * 2, 16 * 1024 * 1024)) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(
+          `Asset range request returned oversized HTTP 200 body (${declaredLen} bytes) for ${relPath}`,
+        );
+      }
     }
     const buf = new Uint8Array(await resp.arrayBuffer());
     if (resp.status === 200) {
-      return buf.subarray(Math.min(start, buf.byteLength), Math.min(end + 1, buf.byteLength));
+      return buf.subarray(0, Math.min(clampedLen, buf.byteLength));
     }
     return buf;
   }

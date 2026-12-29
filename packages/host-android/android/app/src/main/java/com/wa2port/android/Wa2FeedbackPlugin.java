@@ -268,7 +268,9 @@ public class Wa2FeedbackPlugin extends Plugin {
         String body
     ) {
         try {
-            String uri = "mailto:" + to
+            String safeTo = FeedbackEmailTargetResolver.sanitizeMailtoRecipient(to);
+            if (safeTo == null) return false;
+            String uri = "mailto:" + safeTo
                 + "?subject=" + percentEncode(subject)
                 + "&body=" + percentEncode(body);
             Intent intent = new Intent(Intent.ACTION_SENDTO, Uri.parse(uri))

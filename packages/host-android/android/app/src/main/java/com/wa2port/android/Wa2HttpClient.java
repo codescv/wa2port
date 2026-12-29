@@ -102,9 +102,8 @@ final class Wa2HttpClient {
         }
         URL currentUrl = Wa2HttpPolicy.validateUrl(rawUrl);
 
-        int effectiveTimeout = timeoutMs > 0 ? timeoutMs : Wa2HttpPolicy.DEFAULT_TIMEOUT_MS;
-        int effectiveMaxBytes =
-            maxResponseBytes > 0 ? maxResponseBytes : Wa2HttpPolicy.DEFAULT_MAX_RESPONSE_BYTES;
+        int effectiveTimeout = Wa2HttpPolicy.clampTimeoutMs(timeoutMs);
+        int effectiveMaxBytes = Wa2HttpPolicy.clampMaxResponseBytes(maxResponseBytes);
 
         OkHttpClient client = baseClient.newBuilder()
             .followRedirects(false)
@@ -124,7 +123,9 @@ final class Wa2HttpClient {
                     }
                     String location = response.header("Location");
                     currentUrl = Wa2HttpPolicy.validateRedirectTransition(currentUrl, location, headers);
-                    if (status == 303 && !"GET".equals(upperMethod) && !"HEAD".equals(upperMethod)) {
+                    if ((status == 301 || status == 302 || status == 303)
+                        && !"GET".equals(upperMethod)
+                        && !"HEAD".equals(upperMethod)) {
                         upperMethod = "GET";
                         bodyBytes = null;
                     }
@@ -171,6 +172,8 @@ final class Wa2HttpClient {
             throw new IOException("Cannot create download parent directory");
         }
         File partFile = new File(destFile.getParentFile(), destFile.getName() + ".part");
+        File etagFile = new File(destFile.getParentFile(), destFile.getName() + ".part.etag");
+        boolean hasExpectedSha = expectedSha256 != null && !expectedSha256.trim().isEmpty();
         long existingBytes = 0L;
         if (resume && partFile.isFile()) {
             long len = partFile.length();
@@ -179,22 +182,42 @@ final class Wa2HttpClient {
             } else {
                 //noinspection ResultOfMethodCallIgnored
                 partFile.delete();
+                //noinspection ResultOfMethodCallIgnored
+                etagFile.delete();
             }
-        } else if (partFile.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            partFile.delete();
+        } else {
+            if (partFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                partFile.delete();
+            }
+            if (etagFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                etagFile.delete();
+            }
         }
 
-        // Fast path: resumed .part already reached exact expectedSize -> verify directly.
+        // Fast path: resumed .part already reached exact expectedSize -> ONLY finalize when verified by SHA-256.
         if (resume && expectedSize > 0L && existingBytes == expectedSize) {
-            String sha = hashFileSha256(partFile);
-            verifyDigestIfExpected(sha, expectedSha256);
-            Wa2FileAccessGuard.moveReplaceExisting(partFile, destFile);
-            if (progressListener != null) {
-                progressListener.onProgress(expectedSize, expectedSize);
+            if (hasExpectedSha) {
+                String sha = hashFileSha256(partFile);
+                verifyDigestIfExpected(sha, expectedSha256);
+                Wa2FileAccessGuard.moveReplaceExisting(partFile, destFile);
+                //noinspection ResultOfMethodCallIgnored
+                etagFile.delete();
+                if (progressListener != null) {
+                    progressListener.onProgress(expectedSize, expectedSize);
+                }
+                return new FileDownloadResult(expectedSize, sha);
             }
-            return new FileDownloadResult(expectedSize, sha);
+            // Without SHA-256 we cannot trust a pre-existing complete .part; restart cleanly.
+            existingBytes = 0L;
+            //noinspection ResultOfMethodCallIgnored
+            partFile.delete();
+            //noinspection ResultOfMethodCallIgnored
+            etagFile.delete();
         }
+
+        String savedIfRange = existingBytes > 0L ? readSmallTokenFile(etagFile) : null;
 
         OkHttpClient client = baseClient.newBuilder()
             .followRedirects(false)
@@ -205,6 +228,7 @@ final class Wa2HttpClient {
 
         URL currentUrl = startUrl;
         Response finalResponse = null;
+        boolean restartedFromZero = false;
         try {
             for (int hop = 0; ; hop++) {
                 checkNotCancelled(cancelFlag);
@@ -215,6 +239,9 @@ final class Wa2HttpClient {
                 reqHeaders.put("Accept-Encoding", "identity");
                 if (existingBytes > 0L) {
                     reqHeaders.put("Range", "bytes=" + existingBytes + "-");
+                    if (savedIfRange != null && !hasHeaderCaseInsensitive(reqHeaders, "If-Range")) {
+                        reqHeaders.put("If-Range", savedIfRange);
+                    }
                 }
                 Request req = buildOkHttpRequest("GET", currentUrl.toString(), reqHeaders, null);
                 Call call = client.newCall(req);
@@ -235,13 +262,40 @@ final class Wa2HttpClient {
                     continue;
                 }
 
-                if (status == 416 && existingBytes > 0L) {
+                if (status == 416 && existingBytes > 0L && !restartedFromZero) {
                     resp.close();
                     // Server rejected Range; restart cleanly from 0.
+                    restartedFromZero = true;
                     existingBytes = 0L;
+                    savedIfRange = null;
                     //noinspection ResultOfMethodCallIgnored
                     partFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    etagFile.delete();
+                    hop = -1;
                     continue;
+                }
+
+                if (status == 206 && existingBytes > 0L) {
+                    ContentRange cr = parseContentRange(resp.header("Content-Range"));
+                    boolean rangeAligned = cr != null
+                        && cr.start == existingBytes
+                        && (expectedSize <= 0L || cr.total <= 0L || cr.total == expectedSize);
+                    if (!rangeAligned) {
+                        resp.close();
+                        if (restartedFromZero) {
+                            throw new IOException("Misaligned HTTP 206 Content-Range on resume");
+                        }
+                        restartedFromZero = true;
+                        existingBytes = 0L;
+                        savedIfRange = null;
+                        //noinspection ResultOfMethodCallIgnored
+                        partFile.delete();
+                        //noinspection ResultOfMethodCallIgnored
+                        etagFile.delete();
+                        hop = -1;
+                        continue;
+                    }
                 }
 
                 if (status != 200 && status != 206) {
@@ -256,6 +310,16 @@ final class Wa2HttpClient {
             boolean appending = (status == 206 && existingBytes > 0L);
             if (!appending) {
                 existingBytes = 0L;
+                //noinspection ResultOfMethodCallIgnored
+                etagFile.delete();
+            }
+
+            String validator = pickIfRangeValidator(
+                finalResponse.header("ETag"),
+                finalResponse.header("Last-Modified")
+            );
+            if (validator != null) {
+                writeSmallTokenFile(etagFile, validator);
             }
 
             ResponseBody body = finalResponse.body();
@@ -308,6 +372,8 @@ final class Wa2HttpClient {
             verifyDigestIfExpected(actualSha, expectedSha256);
 
             Wa2FileAccessGuard.moveReplaceExisting(partFile, destFile);
+            //noinspection ResultOfMethodCallIgnored
+            etagFile.delete();
             if (progressListener != null) {
                 progressListener.onProgress(written, totalBytes > 0L ? totalBytes : written);
             }
@@ -419,6 +485,87 @@ final class Wa2HttpClient {
                 if (n > 0) md.update(buf, 0, n);
             }
         }
+    }
+
+    static final class ContentRange {
+        final long start;
+        final long end;
+        final long total; // -1 if '*'
+
+        ContentRange(long start, long end, long total) {
+            this.start = start;
+            this.end = end;
+            this.total = total;
+        }
+    }
+
+    /** Parses RFC 9110 {@code Content-Range: bytes S-E/T} (or {@code /*}). Returns null if malformed. */
+    @Nullable
+    static ContentRange parseContentRange(@Nullable String header) {
+        if (header == null) return null;
+        String trimmed = header.trim();
+        if (!trimmed.toLowerCase(Locale.ROOT).startsWith("bytes ")) return null;
+        String rest = trimmed.substring(6).trim();
+        int slash = rest.indexOf('/');
+        int dash = rest.indexOf('-');
+        if (dash <= 0 || slash <= dash + 1) return null;
+        try {
+            long start = Long.parseLong(rest.substring(0, dash).trim());
+            long end = Long.parseLong(rest.substring(dash + 1, slash).trim());
+            String totalStr = rest.substring(slash + 1).trim();
+            long total = "*".equals(totalStr) ? -1L : Long.parseLong(totalStr);
+            if (start < 0L || end < start) return null;
+            if (total >= 0L && end >= total) return null;
+            return new ContentRange(start, end, total);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private static String pickIfRangeValidator(@Nullable String etag, @Nullable String lastModified) {
+        if (etag != null) {
+            String t = etag.trim();
+            // RFC 9110 §13.1.5: If-Range requires a strong validator (no weak "W/" ETags).
+            if (!t.isEmpty() && !t.startsWith("W/") && !Wa2HttpPolicy.hasControlChars(t)) {
+                return t;
+            }
+        }
+        if (lastModified != null) {
+            String lm = lastModified.trim();
+            if (!lm.isEmpty() && !Wa2HttpPolicy.hasControlChars(lm)) {
+                return lm;
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasHeaderCaseInsensitive(Map<String, String> headers, String name) {
+        for (String k : headers.keySet()) {
+            if (k != null && k.equalsIgnoreCase(name)) return true;
+        }
+        return false;
+    }
+
+    @Nullable
+    private static String readSmallTokenFile(File file) {
+        if (!file.isFile() || file.length() <= 0L || file.length() > 512L) return null;
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[(int) file.length()];
+            int n = in.read(buf);
+            if (n <= 0) return null;
+            String s = new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+            return s.isEmpty() || Wa2HttpPolicy.hasControlChars(s) ? null : s;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void writeSmallTokenFile(File file, String value) {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(value.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (Throwable ignored) {}
     }
 
     private static MessageDigest newSha256() {

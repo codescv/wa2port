@@ -79,6 +79,12 @@ public final class CapacitorSchemeHandler: NSObject, WKURLSchemeHandler {
     task.didFinish()
   }
 
+  private func fail(_ task: any WKURLSchemeTask, error: Error) {
+    guard isActive(task) else { return }
+    active.remove(ObjectIdentifier(task))
+    task.didFailWithError(error)
+  }
+
   private func send(
     _ task: any WKURLSchemeTask, url: URL, status: Int, headers: [String: String], body: Data?
   ) {
@@ -135,33 +141,32 @@ public final class CapacitorSchemeHandler: NSObject, WKURLSchemeHandler {
     }
   }
 
-  // MARK: - /_wa2_asset_/ Range handler (Int64 offsets >4 GB)
+  // MARK: - /_wa2_asset_/ Range handler (Int64 offsets >4 GB, resolved off MainActor)
 
   private func serveWa2Asset(
     _ task: any WKURLSchemeTask, url: URL, relativePath: String, method: String
   ) {
-    guard
-      let canonicalPath = assetRoots.resolveAllowedAssetFile(
-        relativePath: relativePath, dataRoot: dataRoot)
-    else {
-      respondError(task, status: 403, message: "Forbidden")
-      return
+    let resolver = assetRoots
+    let rootData = dataRoot
+    let rangeHeader = task.request.value(forHTTPHeaderField: "Range")
+    let box = UncheckedBox(task)
+    ioQueue.async { [weak self] in
+      guard let self else { return }
+      guard
+        let canonicalPath = resolver.resolveAllowedAssetFile(
+          relativePath: relativePath, dataRoot: rootData)
+      else {
+        onMain { [weak self] in self?.respondError(box.value, status: 403, message: "Forbidden") }
+        return
+      }
+      self.streamResolvedFileOnIoQueue(
+        box, url: url, canonicalPath: canonicalPath, rangeHeader: rangeHeader, method: method)
     }
-    var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: canonicalPath, isDirectory: &isDir),
-      !isDir.boolValue
-    else {
-      respondError(task, status: 404, message: "Not Found")
-      return
-    }
-    streamFile(
-      task, url: url, path: canonicalPath, mimeType: CapacitorMIME.type(forPath: canonicalPath),
-      method: method)
   }
 
   // MARK: - /_capacitor_file_ jailed handler
 
-  public func resolveAllowedServedFilePath(_ path: String) -> String? {
+  nonisolated public func resolveAllowedServedFilePath(_ path: String) -> String? {
     var roots: [URL] = []
     if let dataRoot { roots.append(dataRoot) }
     roots.append(contentsOf: assetRoots.allowedAssetRoots())
@@ -171,34 +176,44 @@ public final class CapacitorSchemeHandler: NSObject, WKURLSchemeHandler {
   }
 
   private func serveFile(_ task: any WKURLSchemeTask, url: URL, path: String, method: String) {
-    guard let canonicalPath = resolveAllowedServedFilePath(path) else {
-      respondError(task, status: 403, message: "Forbidden")
-      return
+    let rangeHeader = task.request.value(forHTTPHeaderField: "Range")
+    let box = UncheckedBox(task)
+    ioQueue.async { [weak self] in
+      guard let self else { return }
+      guard let canonicalPath = self.resolveAllowedServedFilePath(path) else {
+        onMain { [weak self] in self?.respondError(box.value, status: 403, message: "Forbidden") }
+        return
+      }
+      self.streamResolvedFileOnIoQueue(
+        box, url: url, canonicalPath: canonicalPath, rangeHeader: rangeHeader, method: method)
     }
-    var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: canonicalPath, isDirectory: &isDir),
-      !isDir.boolValue
-    else {
-      respondError(task, status: 404, message: "Not Found")
-      return
-    }
-    streamFile(
-      task, url: url, path: canonicalPath, mimeType: CapacitorMIME.type(forPath: canonicalPath),
-      method: method)
   }
 
-  /// Streams a local file with 64-bit `Int64` HTTP `Range` support (no `Access-Control-Allow-Origin: *`).
-  private func streamFile(
-    _ task: any WKURLSchemeTask, url: URL, path: String, mimeType: String, method: String
+  /// Streams a local file with 64-bit `Int64` HTTP `Range` support on `ioQueue` (off `@MainActor`).
+  /// Adds `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff` so arbitrary
+  /// user/asset files cannot run active script on the `capacitor://localhost` app origin.
+  nonisolated private func streamResolvedFileOnIoQueue(
+    _ box: UncheckedBox<any WKURLSchemeTask>,
+    url: URL,
+    canonicalPath: String,
+    rangeHeader: String?,
+    method: String
   ) {
     let fm = FileManager.default
-    guard isActive(task) else { return }
-    let size = ((try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.int64Value ?? 0
-    let rangeHeader = task.request.value(forHTTPHeaderField: "Range")
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: canonicalPath, isDirectory: &isDir), !isDir.boolValue else {
+      onMain { [weak self] in self?.respondError(box.value, status: 404, message: "Not Found") }
+      return
+    }
+
+    let size = ((try? fm.attributesOfItem(atPath: canonicalPath))?[.size] as? NSNumber)?.int64Value ?? 0
+    let mimeType = CapacitorMIME.type(forPath: canonicalPath)
     var headers: [String: String] = [
       "Content-Type": mimeType,
       "Accept-Ranges": "bytes",
       "Cache-Control": "no-store",
+      "Content-Security-Policy": "sandbox",
+      "X-Content-Type-Options": "nosniff",
     ]
     let start: Int64
     let length: Int64
@@ -214,63 +229,80 @@ public final class CapacitorSchemeHandler: NSObject, WKURLSchemeHandler {
       status = 206
       headers["Content-Range"] = "bytes \(range.start)-\(range.end)/\(size)"
     case .unsatisfiable:
-      send(
-        task, url: url, status: 416,
-        headers: [
-          "Content-Range": "bytes */\(size)",
-          "Content-Length": "0",
-          "Cache-Control": "no-store",
-        ],
-        body: nil)
+      let unsatHeaders: [String: String] = [
+        "Content-Range": "bytes */\(size)",
+        "Content-Length": "0",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "sandbox",
+        "X-Content-Type-Options": "nosniff",
+      ]
+      onMain { [weak self] in
+        self?.send(box.value, url: url, status: 416, headers: unsatHeaders, body: nil)
+      }
       return
     }
     headers["Content-Length"] = String(length)
-    guard let handle = FileHandle(forReadingAtPath: path) else {
-      respondError(task, status: 403, message: "Forbidden")
+
+    guard let handle = FileHandle(forReadingAtPath: canonicalPath) else {
+      onMain { [weak self] in self?.respondError(box.value, status: 403, message: "Forbidden") }
       return
     }
-    guard isActive(task) else {
-      try? handle.close()
-      return
-    }
-    task.didReceive(
-      HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
-    )
-    if method == "HEAD" || length == 0 {
-      try? handle.close()
-      finish(task)
-      return
-    }
-    let box = UncheckedBox(task)
-    let handleBox = UncheckedBox(handle)
-    ioQueue.async { [weak self] in
-      let handle = handleBox.value
-      defer { try? handle.close() }
+    defer { try? handle.close() }
+
+    if method != "HEAD", length > 0 {
       do {
         try handle.seek(toOffset: UInt64(start))
       } catch {
-        DispatchQueue.main.async { self?.finish(box.value) }
+        onMain { [weak self] in self?.fail(box.value, error: error) }
         return
       }
-      var remaining = length
-      while remaining > 0 {
-        let count = Int(min(Int64(CapacitorSchemeHandler.chunkSize), remaining))
-        let chunk = (try? handle.read(upToCount: count)) ?? nil
-        guard let chunk, !chunk.isEmpty else { break }
-        remaining -= Int64(chunk.count)
-        var keepGoing = true
-        DispatchQueue.main.sync {
-          MainActor.assumeIsolated {
-            guard let self, self.isActive(box.value) else {
-              keepGoing = false
-              return
-            }
-            box.value.didReceive(chunk)
-          }
-        }
-        if !keepGoing { return }
-      }
-      DispatchQueue.main.async { self?.finish(box.value) }
     }
+
+    let responseHeaders = headers
+    let stillActive: Bool = DispatchQueue.main.sync {
+      MainActor.assumeIsolated {
+        guard self.isActive(box.value) else { return false }
+        let response = HTTPURLResponse(
+          url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: responseHeaders)!
+        box.value.didReceive(response)
+        if method == "HEAD" || length == 0 {
+          self.finish(box.value)
+          return false
+        }
+        return true
+      }
+    }
+    if !stillActive { return }
+
+    var remaining = length
+    while remaining > 0 {
+      let count = Int(min(Int64(CapacitorSchemeHandler.chunkSize), remaining))
+      let chunk: Data?
+      do {
+        chunk = try handle.read(upToCount: count)
+      } catch {
+        onMain { [weak self] in self?.fail(box.value, error: error) }
+        return
+      }
+      guard let chunk, !chunk.isEmpty else {
+        let shortReadError = NSError(
+          domain: NSPOSIXErrorDomain,
+          code: Int(POSIXErrorCode.EIO.rawValue),
+          userInfo: [NSLocalizedDescriptionKey: "Unexpected EOF while streaming local file"]
+        )
+        onMain { [weak self] in self?.fail(box.value, error: shortReadError) }
+        return
+      }
+      remaining -= Int64(chunk.count)
+      let keepGoing: Bool = DispatchQueue.main.sync {
+        MainActor.assumeIsolated {
+          guard self.isActive(box.value) else { return false }
+          box.value.didReceive(chunk)
+          return true
+        }
+      }
+      if !keepGoing { return }
+    }
+    onMain { [weak self] in self?.finish(box.value) }
   }
 }

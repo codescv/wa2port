@@ -26,9 +26,22 @@ import java.util.Set;
  * </ul>
  */
 final class Wa2HttpPolicy {
+    static final int MIN_TIMEOUT_MS = 1_000;
     static final int DEFAULT_TIMEOUT_MS = 60_000;
+    static final int MAX_TIMEOUT_MS = 300_000;
     static final int DEFAULT_MAX_RESPONSE_BYTES = 33_554_432; // 32 MiB
+    static final int MAX_ALLOWED_RESPONSE_BYTES = 67_108_864; // 64 MiB hard ceiling
     static final int MAX_REDIRECTS = 5;
+
+    static int clampTimeoutMs(int requested) {
+        if (requested <= 0) return DEFAULT_TIMEOUT_MS;
+        return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, requested));
+    }
+
+    static int clampMaxResponseBytes(int requested) {
+        if (requested <= 0) return DEFAULT_MAX_RESPONSE_BYTES;
+        return Math.min(MAX_ALLOWED_RESPONSE_BYTES, requested);
+    }
 
     static final Set<String> LOCAL_CLEARTEXT_HOSTS = Collections.unmodifiableSet(
         new HashSet<>(Arrays.asList("localhost", "127.0.0.1", "10.0.2.2"))

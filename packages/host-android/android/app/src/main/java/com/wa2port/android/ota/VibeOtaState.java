@@ -26,6 +26,7 @@ final class VibeOtaState {
     String previousVersion;
     String unconfirmedVersion;
     int unconfirmedBootAttempts;
+    long lastPassiveSyncAtMs;
     final List<String> failedVersions = new ArrayList<>();
 
     static VibeOtaState load(File stateFile) {
@@ -43,6 +44,8 @@ final class VibeOtaState {
             s.unconfirmedBootAttempts = attempts != null && attempts >= 0 && attempts <= 10
                 ? attempts.intValue()
                 : 0;
+            Long lastSync = VibeOtaJson.optLong(obj, "lastPassiveSyncAtMs");
+            s.lastPassiveSyncAtMs = lastSync != null && lastSync > 0L ? lastSync : 0L;
             Set<String> dedup = new LinkedHashSet<>();
             for (String v : VibeOtaJson.optStringList(obj, "failedVersions")) {
                 if (VibeOtaSemver.isValid(v)) dedup.add(v);
@@ -69,6 +72,7 @@ final class VibeOtaState {
         obj.put("previousVersion", previousVersion);
         obj.put("unconfirmedVersion", unconfirmedVersion);
         obj.put("unconfirmedBootAttempts", unconfirmedBootAttempts);
+        obj.put("lastPassiveSyncAtMs", lastPassiveSyncAtMs);
         obj.put("failedVersions", new ArrayList<>(failedVersions));
         byte[] bytes = VibeOtaJson.stringifyObject(obj).getBytes(StandardCharsets.UTF_8);
 
