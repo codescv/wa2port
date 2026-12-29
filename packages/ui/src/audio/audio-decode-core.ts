@@ -182,6 +182,7 @@ export class AudioDecodeWorkerCore {
           channels: header.channels,
           totalFrames: header.totalFrames,
           durationSec: header.durationSec,
+          compressedBytes: 0,
         });
         return;
       }
@@ -226,6 +227,7 @@ export class AudioDecodeWorkerCore {
         channels: decoder.channels,
         totalFrames: decoder.totalFrames,
         durationSec,
+        compressedBytes: slice.byteLength,
       });
     } catch (err) {
       if (ctrl.signal.aborted || this.disposed) return;
@@ -235,13 +237,22 @@ export class AudioDecodeWorkerCore {
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      this.opening.delete(cmd.streamId);
+      if (this.opening.get(cmd.streamId) === ctrl) {
+        this.opening.delete(cmd.streamId);
+      }
     }
   }
 
   private async pullChunk(streamId: number, requestedFrames: number): Promise<void> {
     const stream = this.streams.get(streamId);
-    if (!stream) return;
+    if (!stream) {
+      this.post({
+        type: 'streamError',
+        streamId,
+        message: `Unknown or closed audio stream: ${streamId}`,
+      });
+      return;
+    }
     const targetFrames = Math.max(1, Math.floor(requestedFrames));
 
     try {

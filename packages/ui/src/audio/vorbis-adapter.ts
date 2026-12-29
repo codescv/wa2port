@@ -115,7 +115,10 @@ export function createWasmVorbisFactory(
       if (!modPromise) modPromise = loadModule();
       const mod = await modPromise;
       const dataPtr = mod._malloc(data.byteLength);
-      if (!dataPtr) throw new Error('wa2vorbis.wasm malloc failed for input stream');
+      if (!dataPtr) {
+        console.warn(`[WA2Audio] wa2vorbis.wasm malloc failed for input stream (${data.byteLength} B)`);
+        throw new Error(`wa2vorbis.wasm malloc failed for input stream (${data.byteLength} B)`);
+      }
       mod.HEAPU8.set(data, dataPtr);
       const handle = mod._vorbis_open(dataPtr, data.byteLength);
       if (!handle) {
@@ -143,6 +146,7 @@ export function createWasmVorbisFactory(
             outPtr = mod._malloc(needSamples * 2);
             if (!outPtr) {
               outCapSamples = 0;
+              console.warn(`[WA2Audio] wa2vorbis.wasm malloc failed for decode buffer (${needSamples * 2} B)`);
               return -1;
             }
             outCapSamples = needSamples;

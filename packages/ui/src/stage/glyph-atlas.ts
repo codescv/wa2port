@@ -334,7 +334,13 @@ export class GlyphAtlasText {
   private readonly tried: Record<TextLang, boolean> = { JP: false, CN: false };
   private readonly loading: Partial<Record<TextLang, Promise<GlyphAtlasData | null>>> = {};
   /** Bounded 2D raster cache of individual tinted glyph cells (<= 4 MB). */
-  private readonly cellCanvasCache = new ByteLruCache<string, HTMLCanvasElement>(4 * 1024 * 1024);
+  private readonly cellCanvasCache = new ByteLruCache<string, HTMLCanvasElement>(
+    4 * 1024 * 1024,
+    (_key, canvas) => {
+      canvas.width = 0;
+      canvas.height = 0;
+    },
+  );
 
   constructor(options: GlyphAtlasTextOptions = {}) {
     this.loadAtlasFile = options.loadAtlasFile ?? null;

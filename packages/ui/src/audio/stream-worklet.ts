@@ -2,6 +2,8 @@ import workletDirectUrl from './stream-worklet-processor.js?url';
 import workletSourceCode from './stream-worklet-processor.js?raw';
 
 export const WORKLET_PROCESSOR_NAME = 'wa2-pcm-ring-processor';
+/** Raw JS source of `wa2-pcm-ring-processor` (for Blob URL fallback and unit tests). */
+export const WORKLET_PROCESSOR_SOURCE = workletSourceCode;
 /** Default ring buffer duration (`~1.5 s` ≈ `576 KB` at 48 kHz stereo Float32). */
 export const DEFAULT_RING_SECONDS = 1.5;
 /** Decode chunk granularity sent to each `AudioWorklet` ring buffer. */
