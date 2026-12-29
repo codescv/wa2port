@@ -349,4 +349,54 @@ describe('MainThreadIoProxyServer + WorkerIoClient', () => {
     client.dispose();
     server.dispose();
   });
+
+  it('passes best-effort AbortSignal to readRange and aborts on readCancel / cancelAll', async () => {
+    const signals: AbortSignal[] = [];
+    const source: ResourceSource = {
+      kind: 'capacitor-android',
+      displayLabel: 'abortable',
+      async listDir() {
+        return [];
+      },
+      async stat() {
+        return { size: 1024 };
+      },
+      readRange(_p: string, _off: number, _len: number, opts?: { signal?: AbortSignal }) {
+        return new Promise<Uint8Array>((_resolve, reject) => {
+          if (opts?.signal) {
+            signals.push(opts.signal);
+            opts.signal.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }
+        });
+      },
+      async close() {},
+    } as ResourceSource;
+
+    const server = new MainThreadIoProxyServer(source);
+    const pair = createEndpointPair();
+    const handle = server.attach(pair.mainSide);
+    const client = new WorkerIoClient(pair.workerSide, { autoAttach: true });
+
+    const ac = new AbortController();
+    const p1 = client.read('a.pak', 0, 8, ac.signal);
+    const p2 = client.read('a.pak', 8, 8);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]!.aborted).toBe(false);
+
+    ac.abort();
+    expect(signals[0]!.aborted).toBe(true);
+    await expect(p1).rejects.toMatchObject({ code: 'ABORTED' });
+
+    handle.cancelAll();
+    expect(signals[1]!.aborted).toBe(true);
+    await expect(p2).rejects.toMatchObject({ code: 'ABORTED' });
+    expect(handle.getInflightCount()).toBe(0);
+
+    client.dispose();
+    server.dispose();
+  });
 });

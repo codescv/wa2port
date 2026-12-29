@@ -18,6 +18,8 @@ import {
 
 /** Default prefetch window size for ASF demuxing (256 KiB per spec). */
 export const ASF_PREFETCH_WINDOW_BYTES = 256 * 1024;
+/** Maximum reassembled ASF media object size (8 MiB) to prevent corrupt-file OOM. */
+export const ASF_MAX_MEDIA_OBJECT_BYTES = 8 * 1024 * 1024;
 const MAX_CACHED_WINDOWS = 3;
 const INITIAL_PROBE_BYTES = 64 * 1024;
 const MAX_TRAILER_READ_BYTES = 1024 * 1024;
@@ -499,6 +501,11 @@ export class AsfDemuxer {
       const mediaObjectSize = readU32LE(pkt, repStart);
       const presentationTime = readU32LE(pkt, repStart + 4);
       const ptsMs = presentationTime - preroll;
+
+      if (mediaObjectSize > ASF_MAX_MEDIA_OBJECT_BYTES) {
+        this.assemblies.delete(streamNumber);
+        continue;
+      }
 
       if (offsetOrPts === 0 && payloadLen === mediaObjectSize) {
         this.assemblies.delete(streamNumber);

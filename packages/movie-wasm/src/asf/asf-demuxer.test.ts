@@ -12,6 +12,7 @@ import {
   ASF_FILE_PROPERTIES_GUID,
   ASF_HEADER_EXTENSION_GUID,
   ASF_HEADER_GUID,
+  ASF_MAX_MEDIA_OBJECT_BYTES,
   ASF_PREFETCH_WINDOW_BYTES,
   ASF_SIMPLE_INDEX_GUID,
   ASF_STREAM_PROPERTIES_GUID,
@@ -518,6 +519,80 @@ describe('ASF demuxer (synthetic)', () => {
     const badReq = sent.shift()!;
     client.handleReply({ type: 'readError', id: badReq.id, code: 'NOT_FOUND' });
     await expect(bad).rejects.toBeInstanceOf(WorkerIoError);
+  });
+
+  it('drops mediaObjectSize exceeding ASF_MAX_MEDIA_OBJECT_BYTES without allocating and continues', async () => {
+    const PKT_SIZE = 64;
+    const PREROLL = 3000;
+    const makeSingle = (obj: number, objSize: number, payload: Uint8Array, pts: number): Uint8Array => {
+      const hdrLen = 3 + 2 + 1 + 6 + 1 + 1 + 4 + 1 + 8;
+      const pad = PKT_SIZE - hdrLen - payload.length;
+      return padPacket(
+        concat(
+          u8(0x82, 0, 0, 0x08, 0x5d, pad),
+          u32(pts),
+          u16(33),
+          u8(0x80 | 1, obj),
+          u32(0),
+          u8(8),
+          u32(objSize),
+          u32(PREROLL + pts),
+          payload,
+        ),
+        PKT_SIZE,
+      );
+    };
+    const huge = makeSingle(1, ASF_MAX_MEDIA_OBJECT_BYTES + 1, u8(1, 2, 3), 0);
+    const giant = makeSingle(2, 0xffffffff, u8(4, 5), 33);
+    const ok = makeSingle(3, 4, u8(9, 8, 7, 6), 66);
+    const children = concat(
+      buildFileProperties(PKT_SIZE, 3, PREROLL, 5000),
+      buildVideoStreamProperties(1, 16, 16, new Uint8Array(0)),
+    );
+    const headerObj = wrapObject(ASF_HEADER_GUID, concat(u32(2), u8(1, 2), children));
+    const dataObj = wrapObject(ASF_DATA_GUID, concat(new Uint8Array(16), u64(3), u16(0), huge, giant, ok));
+    const demuxer = await AsfDemuxer.open(memoryReader(concat(headerObj, dataObj)));
+    const p = await demuxer.nextPacket();
+    expect(p?.ptsMs).toBe(66);
+    expect(p?.data).toEqual(u8(9, 8, 7, 6));
+    expect(await demuxer.nextPacket()).toBeNull();
+  });
+
+  it('WorkerIoClient.cancelAll keeps inflight wire slots reserved until replies arrive', async () => {
+    const sent: number[] = [];
+    const cancelled: number[] = [];
+    const client = new WorkerIoClient(
+      (req) => sent.push(req.id),
+      2,
+      1024,
+      (id) => cancelled.push(id),
+    );
+    const r1 = client.read('a.pak', 0, 4);
+    const r2 = client.read('a.pak', 4, 4);
+    const r3 = client.read('a.pak', 8, 4);
+    expect(sent).toEqual([1, 2]);
+
+    client.cancelAll();
+    await expect(r1).rejects.toMatchObject({ code: 'ABORTED' });
+    await expect(r2).rejects.toMatchObject({ code: 'ABORTED' });
+    await expect(r3).rejects.toMatchObject({ code: 'ABORTED' });
+    expect(cancelled).toEqual([1, 2]);
+    // Both wire slots stay occupied until replies 1 & 2 come back.
+    expect(client.inflightCount).toBe(2);
+
+    const r4 = client.read('a.pak', 12, 4);
+    expect(sent).toEqual([1, 2]); // Still queued!
+    expect(client.queuedCount).toBe(1);
+
+    // Late reply for cancelled id=1 frees slot and dispatches id=4.
+    client.handleReply({ type: 'readError', id: 1, code: 'ABORTED' });
+    expect(sent).toEqual([1, 2, 4]);
+    client.handleReply({ type: 'readResult', id: 2, buffer: new ArrayBuffer(4) });
+    const okBuf = new ArrayBuffer(4);
+    new Uint8Array(okBuf).set([1, 2, 3, 4]);
+    client.handleReply({ type: 'readResult', id: 4, buffer: okBuf });
+    expect(await r4).toEqual(u8(1, 2, 3, 4));
+    expect(client.inflightCount).toBe(0);
   });
 });
 

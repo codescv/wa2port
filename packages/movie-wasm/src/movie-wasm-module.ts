@@ -242,6 +242,13 @@ export class WasmVideoDecoder {
     return this.mod._video_receive(this.handle);
   }
 
+  /** Returns the currently received frame's PTS (ms) without copying YUV planes. */
+  currentPtsMs(fallbackPtsMs: number): number {
+    if (!this.handle) return fallbackPtsMs;
+    const rawPts = this.mod._video_pts_ms(this.handle);
+    return Number.isFinite(rawPts) ? rawPts : fallbackPtsMs;
+  }
+
   /** Copies the currently received YUV420p frame directly into fresh transferable `Uint8Array`s (single copy). */
   copyCurrentFrame(fallbackPtsMs: number): DecodedYuvFrame {
     const mod = this.mod;

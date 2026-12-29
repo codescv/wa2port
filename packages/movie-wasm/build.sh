@@ -83,7 +83,7 @@ if [[ "${BUILD_VORBIS}" -eq 1 ]]; then
     -sUSE_PTHREADS=0 \
     -sALLOW_MEMORY_GROWTH=1 \
     -sINITIAL_MEMORY=4194304 \
-    -sMAXIMUM_MEMORY=33554432 \
+    -sMAXIMUM_MEMORY=134217728 \
     -sFILESYSTEM=0 \
     -sSINGLE_FILE=0 \
     -sEXPORTED_FUNCTIONS=_malloc,_free,_vorbis_open,_vorbis_sample_rate,_vorbis_channels,_vorbis_total_frames,_vorbis_decode_s16,_vorbis_decode_f32,_vorbis_rewind,_vorbis_close,_vorbis_last_error \

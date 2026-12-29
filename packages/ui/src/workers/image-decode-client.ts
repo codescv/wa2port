@@ -8,6 +8,10 @@ import type {
   ImageFormat,
 } from './image-decode-protocol.js';
 
+/** Default per-job decode timeout (ms). */
+export const DEFAULT_IMAGE_DECODE_TIMEOUT_MS = 15_000;
+const MAX_EAGER_RECREATES = 3;
+
 export interface ImageDecodeClientOptions {
   /** Optional main-thread I/O proxy server (required when using `decodeRange`). */
   readonly ioServer?: MainThreadIoProxyServer;
@@ -15,13 +19,28 @@ export interface ImageDecodeClientOptions {
   readonly endpoint?: WorkerIoMessageEndpoint;
   /** Optional terminate hook when supplying a custom `endpoint`. */
   readonly onDisposeEndpoint?: () => void;
+  /** Optional factory used to create and recreate the worker after `error`/`messageerror`. */
+  readonly endpointFactory?: () => {
+    readonly endpoint: WorkerIoMessageEndpoint;
+    readonly dispose?: () => void;
+  };
   /** Disable spawning a real Web Worker (runs `ImageDecodeWorkerCore` in-process). */
   readonly inProcess?: boolean;
+  /** Per-job timeout in ms (`0` disables timeouts). Defaults to 15,000 ms. */
+  readonly jobTimeoutMs?: number;
 }
 
 interface PendingJob<T> {
   resolve: (value: T) => void;
   reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface ErrorListenableEndpoint extends WorkerIoMessageEndpoint {
+  addEventListener(type: 'message', listener: (ev: MessageEvent<unknown>) => void): void;
+  addEventListener(type: 'error' | 'messageerror', listener: (ev: Event) => void): void;
+  removeEventListener(type: 'message', listener: (ev: MessageEvent<unknown>) => void): void;
+  removeEventListener(type: 'error' | 'messageerror', listener: (ev: Event) => void): void;
 }
 
 function cloneToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -43,11 +62,11 @@ function createInProcessWorker(): {
         for (const l of workerListeners) l(ev);
       });
     },
-    addEventListener(_t, l) {
-      mainListeners.add(l);
+    addEventListener(type, l) {
+      if (type === 'message') mainListeners.add(l);
     },
-    removeEventListener(_t, l) {
-      mainListeners.delete(l);
+    removeEventListener(type, l) {
+      if (type === 'message') mainListeners.delete(l);
     },
   };
   const workerSide: WorkerIoMessageEndpoint = {
@@ -57,11 +76,11 @@ function createInProcessWorker(): {
         for (const l of mainListeners) l(ev);
       });
     },
-    addEventListener(_t, l) {
-      workerListeners.add(l);
+    addEventListener(type, l) {
+      if (type === 'message') workerListeners.add(l);
     },
-    removeEventListener(_t, l) {
-      workerListeners.delete(l);
+    removeEventListener(type, l) {
+      if (type === 'message') workerListeners.delete(l);
     },
   };
   const core = new ImageDecodeWorkerCore(workerSide);
@@ -74,35 +93,148 @@ function createInProcessWorker(): {
 /**
  * Main-thread client managing the dedicated image-decode worker.
  * Returns `Uint8Array` (`ArrayBufferView`) backed by transferred `ArrayBuffer`s.
+ *
+ * Listens for `error` and `messageerror` events on the worker, rejects all
+ * pending jobs, recreates the worker cleanly (when backed by a worker/factory),
+ * and enforces per-job timeouts so callers never hang on a dead/wedged worker.
  */
 export class ImageDecodeClient {
-  private readonly endpoint: WorkerIoMessageEndpoint;
-  private readonly disposeEndpoint: (() => void) | null;
-  private readonly ioHandle: WorkerIoClientHandle | null;
+  private readonly ioServer: MainThreadIoProxyServer | undefined;
+  private readonly jobTimeoutMs: number;
+  private readonly factory: (() => { readonly endpoint: WorkerIoMessageEndpoint; readonly dispose?: () => void }) | null;
+  private endpoint: WorkerIoMessageEndpoint | null = null;
+  private disposeEndpoint: (() => void) | null = null;
+  private ioHandle: WorkerIoClientHandle | null = null;
   private readonly pending = new Map<number, PendingJob<unknown>>();
-  private readonly listener: (ev: MessageEvent<unknown>) => void;
+  private readonly messageListener: (ev: MessageEvent<unknown>) => void;
+  private readonly errorListener: (ev: Event) => void;
+  private readonly messageErrorListener: (ev: Event) => void;
   private nextId = 1;
+  private consecutiveCrashes = 0;
   private disposed = false;
 
   constructor(options: ImageDecodeClientOptions = {}) {
-    if (options.endpoint) {
-      this.endpoint = options.endpoint;
-      this.disposeEndpoint = options.onDisposeEndpoint ?? null;
-    } else if (options.inProcess || typeof Worker === 'undefined') {
-      const local = createInProcessWorker();
-      this.endpoint = local.endpoint;
-      this.disposeEndpoint = local.dispose;
-    } else {
-      const worker = new Worker(new URL('./image-decode-worker.ts', import.meta.url), {
-        type: 'module',
-      });
-      this.endpoint = worker as unknown as WorkerIoMessageEndpoint;
-      this.disposeEndpoint = () => worker.terminate();
-    }
+    this.ioServer = options.ioServer;
+    this.jobTimeoutMs =
+      options.jobTimeoutMs !== undefined
+        ? Math.max(0, options.jobTimeoutMs)
+        : DEFAULT_IMAGE_DECODE_TIMEOUT_MS;
 
-    this.ioHandle = options.ioServer ? options.ioServer.attach(this.endpoint) : null;
-    this.listener = (ev: MessageEvent<unknown>) => this.onMessage(ev.data);
-    this.endpoint.addEventListener('message', this.listener);
+    this.messageListener = (ev: MessageEvent<unknown>) => this.onMessage(ev.data);
+    this.errorListener = (ev: Event) => {
+      // Guard against simple mock endpoints whose `addEventListener(_t, l)` ignores event type.
+      if (ev && typeof ev === 'object' && 'type' in ev && ev.type !== 'error') return;
+      if (ev && typeof ev === 'object' && !('type' in ev) && 'data' in ev) return;
+      const msg =
+        ev && typeof ev === 'object' && 'message' in ev && typeof (ev as ErrorEvent).message === 'string'
+          ? (ev as ErrorEvent).message
+          : 'worker error';
+      this.handleWorkerFailure(`Image decode worker crashed: ${msg || 'worker error'}`);
+    };
+    this.messageErrorListener = (ev: Event) => {
+      if (ev && typeof ev === 'object' && 'type' in ev && ev.type !== 'messageerror') return;
+      if (ev && typeof ev === 'object' && !('type' in ev) && 'data' in ev) return;
+      this.handleWorkerFailure('Image decode worker messageerror (deserialization failed)');
+    };
+
+    if (options.endpointFactory) {
+      this.factory = options.endpointFactory;
+      this.mountFromFactory();
+    } else if (options.endpoint) {
+      this.factory = null;
+      this.mountEndpoint(options.endpoint, options.onDisposeEndpoint ?? null);
+    } else if (options.inProcess || typeof Worker === 'undefined') {
+      this.factory = () => createInProcessWorker();
+      this.mountFromFactory();
+    } else {
+      this.factory = () => {
+        const worker = new Worker(new URL('./image-decode-worker.ts', import.meta.url), {
+          type: 'module',
+        });
+        return {
+          endpoint: worker as unknown as WorkerIoMessageEndpoint,
+          dispose: () => worker.terminate(),
+        };
+      };
+      this.mountFromFactory();
+    }
+  }
+
+  private mountFromFactory(): void {
+    if (!this.factory || this.disposed) return;
+    const created = this.factory();
+    this.mountEndpoint(created.endpoint, created.dispose ?? null);
+  }
+
+  private mountEndpoint(endpoint: WorkerIoMessageEndpoint, dispose: (() => void) | null): void {
+    this.endpoint = endpoint;
+    this.disposeEndpoint = dispose;
+    this.ioHandle = this.ioServer ? this.ioServer.attach(endpoint) : null;
+    const ep = endpoint as ErrorListenableEndpoint;
+    ep.addEventListener('message', this.messageListener);
+    ep.addEventListener('error', this.errorListener);
+    ep.addEventListener('messageerror', this.messageErrorListener);
+  }
+
+  private unmountEndpoint(): void {
+    const ep = this.endpoint as ErrorListenableEndpoint | null;
+    if (ep) {
+      ep.removeEventListener('message', this.messageListener);
+      ep.removeEventListener('error', this.errorListener);
+      ep.removeEventListener('messageerror', this.messageErrorListener);
+    }
+    this.ioHandle?.detach();
+    this.ioHandle = null;
+    const dispose = this.disposeEndpoint;
+    this.endpoint = null;
+    this.disposeEndpoint = null;
+    try {
+      dispose?.();
+    } catch {
+      // Ignore termination failures on an already-crashed worker.
+    }
+  }
+
+  private handleWorkerFailure(reason: string): void {
+    if (this.disposed) return;
+    const hadEndpoint = this.endpoint !== null;
+    const err = new Error(reason);
+    const jobs = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const job of jobs) {
+      if (job.timer !== null) clearTimeout(job.timer);
+      job.reject(err);
+    }
+    if (!this.factory) {
+      // Single externally supplied endpoint cannot be recreated; leave mounted if still usable.
+      return;
+    }
+    if (hadEndpoint) {
+      this.unmountEndpoint();
+      this.consecutiveCrashes++;
+      // Recreate eagerly up to MAX_EAGER_RECREATES; thereafter recreate lazily on next request
+      // to avoid a tight crash loop if the worker script itself is permanently broken.
+      if (this.consecutiveCrashes <= MAX_EAGER_RECREATES) {
+        try {
+          this.mountFromFactory();
+        } catch {
+          // Next decode call will retry mounting and report the failure cleanly.
+        }
+      }
+    }
+  }
+
+  private ensureEndpoint(): WorkerIoMessageEndpoint {
+    if (this.disposed) {
+      throw new Error('ImageDecodeClient is disposed');
+    }
+    if (!this.endpoint) {
+      if (!this.factory) {
+        throw new Error('ImageDecodeClient endpoint is unavailable');
+      }
+      this.mountFromFactory();
+    }
+    return this.endpoint!;
   }
 
   decodeBytes(
@@ -172,30 +304,59 @@ export class ImageDecodeClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.endpoint.removeEventListener('message', this.listener);
-    this.ioHandle?.detach();
     for (const [id, job] of this.pending.entries()) {
+      if (job.timer !== null) clearTimeout(job.timer);
       try {
-        this.endpoint.postMessage({ type: 'cancel', id } satisfies ImageDecodeWorkerCommand);
+        this.endpoint?.postMessage({ type: 'cancel', id } satisfies ImageDecodeWorkerCommand);
       } catch {
         // Ignore terminated worker.
       }
       job.reject(new Error('ImageDecodeClient disposed'));
     }
     this.pending.clear();
-    this.disposeEndpoint?.();
+    this.unmountEndpoint();
   }
 
   private send<T>(id: number, cmd: ImageDecodeWorkerCommand, transfer: Transferable[]): Promise<T> {
+    let endpoint: WorkerIoMessageEndpoint;
+    try {
+      endpoint = this.ensureEndpoint();
+    } catch (err: unknown) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
     return new Promise<T>((resolve, reject) => {
+      const timer =
+        this.jobTimeoutMs > 0
+          ? setTimeout(() => {
+              const entry = this.pending.get(id);
+              if (!entry) return;
+              this.pending.delete(id);
+              try {
+                this.endpoint?.postMessage({ type: 'cancel', id } satisfies ImageDecodeWorkerCommand);
+              } catch {
+                // Ignore terminated worker.
+              }
+              entry.reject(new Error(`Image decode job ${id} timed out after ${this.jobTimeoutMs}ms`));
+            }, this.jobTimeoutMs)
+          : null;
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
         reject,
+        timer,
       });
-      if (transfer.length > 0) {
-        this.endpoint.postMessage(cmd, transfer);
-      } else {
-        this.endpoint.postMessage(cmd);
+      try {
+        if (transfer.length > 0) {
+          endpoint.postMessage(cmd, transfer);
+        } else {
+          endpoint.postMessage(cmd);
+        }
+      } catch (err: unknown) {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          if (entry.timer !== null) clearTimeout(entry.timer);
+        }
+        reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
@@ -209,6 +370,8 @@ export class ImageDecodeClient {
     const job = this.pending.get(msg.id);
     if (!job) return;
     this.pending.delete(msg.id);
+    if (job.timer !== null) clearTimeout(job.timer);
+    this.consecutiveCrashes = 0;
 
     switch (msg.type) {
       case 'decoded':
