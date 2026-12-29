@@ -19,7 +19,7 @@ public protocol Wa2ScreenController: AnyObject {
 /// NEVER logs arguments or return payloads of secret, auth, or HTTP methods.
 @MainActor
 public final class Wa2NativePlugin: CapacitorPlugin {
-  private static let folderImportTransferId = "game-folder-import"
+  nonisolated private static let folderImportTransferId = "game-folder-import"
 
   public let assetRoots: Wa2AssetRootResolver
   public let dataRoot: URL
@@ -527,6 +527,7 @@ public final class Wa2NativePlugin: CapacitorPlugin {
     }
 
     Task.detached(priority: .userInitiated) { [weak self] in
+      let weakPlugin = self
       do {
         let result = try await client.downloadFile(
           transferId: transferId,
@@ -537,7 +538,7 @@ public final class Wa2NativePlugin: CapacitorPlugin {
           expectedSha256: sha256,
           headers: headers,
           onProgress: { bytes, totalBytes in
-            self?.notifyListeners(
+            weakPlugin?.notifyListeners(
               "downloadProgress",
               data: [
                 "transferId": transferId,
