@@ -294,6 +294,8 @@ export interface Wa2UiRuntime {
   /** Optional async real TGA decoder for CG/Replay thumbnails & viewer. */
   loadCgImageUrl?(card: CgCardEntry, variationIndex: number): Promise<string | null>;
   loadReplayImageUrl?(item: SceneReplayItem): Promise<string | null>;
+  /** Revokes cached gallery object URLs once the gallery screen unmounts. */
+  clearGalleryImageCache?(): void;
   /** Explain a line (2-stage skeleton -> data; Simplified Chinese output). */
   explainLine(
     line: DialogueLine,

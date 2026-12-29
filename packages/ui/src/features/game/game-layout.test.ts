@@ -42,6 +42,26 @@ describe('GameLayout, DeckLayout, TextScale, QuickBarLayout, ClampPan', () => {
     expect(g.choiceRect!.top).toBeGreaterThan(g.advFrame!.bottom);
   });
 
+  it('prevents prompt text clipping and QuickBar overlap in portrait at textScale 130% and 145% with Android nav insets (M-U4)', () => {
+    // 412x915 portrait with Android status bar (28px) and gesture-nav QuickBar (84px -> insetBottom 40px)
+    for (const scale of [1.3, 1.45]) {
+      for (const lang of ['JP', 'BOTH'] as const) {
+        const g = GameLayout.compute(412, 915, 28, 40, scale, lang, true, true);
+        expect(g.advFrame).not.toBeNull();
+        expect(g.choiceRect).not.toBeNull();
+        // Prompt box must leave room for >= 3 ruby-safe JP lines above the 33px CSS padding/border chrome
+        const innerPromptH = rectHeight(g.advFrame!) - 33;
+        expect(innerPromptH).toBeGreaterThanOrEqual(115);
+        // Choice container sits strictly below advFrame and strictly above the bottom HUD bar
+        expect(g.choiceRect!.top).toBeGreaterThan(g.advFrame!.bottom);
+        const choiceScreenBottom = g.content.top + g.choiceRect!.bottom;
+        expect(choiceScreenBottom).toBeLessThanOrEqual(g.hudTop - DeckLayout.DECK_BOTTOM_DP);
+        // Adequate vertical budget remains for choice cards (or scroll list)
+        expect(rectHeight(g.choiceRect!)).toBeGreaterThanOrEqual(240);
+      }
+    }
+  });
+
   it('computes Landscape SIDE, TOP, and OVERLAY QuickBar placements accurately', () => {
     const wide = GameLayout.compute(915, 412, 0, 0, 1.0, 'BOTH', false, true);
     expect(wide.portrait).toBe(false);

@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { DEFAULT_SETTINGS_V2, type PlatformServices } from '@wa2port/platform';
 import { App } from '../app/App.js';
 import { createMockUiRuntime } from '../adapters/mock-runtime.js';
+import type { MovieController, MovieStartOptions } from '../adapters/movie-controller.js';
+import { createRealUiRuntime } from '../adapters/real-runtime.js';
 import { createWa2AppStore } from '../store/app-store.js';
 
 afterEach(() => {
@@ -249,5 +252,237 @@ describe('WA2Port v2 UI screens, platform constraints, i18n, galleries, AI, and 
     await waitFor(() => {
       expect(screen.queryByTestId('cloud-sync-conflict-overlay')).toBeNull();
     });
+  });
+
+  it('auto-finishes MovieOverlay on error/missing archive and never restarts on AUTO benchmark or volume change (M-U2, M-U3)', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    let capturedOpts: MovieStartOptions | null = null;
+    const startWasmOnCanvas = vi.fn((_canvas: HTMLCanvasElement, opts: MovieStartOptions) => {
+      capturedOpts = opts;
+    });
+    const setVolume = vi.fn();
+    const stop = vi.fn();
+    const fakeCtrl = {
+      resolveLooseMp4Url: vi.fn(async () => null),
+      startWasmOnCanvas,
+      setVolume,
+      stop,
+      getStats: vi.fn(() => ({
+        stem: 'mv000',
+        relPath: 'mv000.pak',
+        mode: 'wasm' as const,
+        width: 1280,
+        height: 720,
+        durationMs: 1000,
+        sampleRate: 44100,
+        channels: 2,
+        framesRendered: 1,
+        audioChunksScheduled: 1,
+        lastPtsMs: 0,
+        lastMeanLuma: 120,
+        eof: false,
+        error: null,
+      })),
+    } as unknown as MovieController;
+
+    const base = createMockUiRuntime();
+    const runtime = {
+      ...base,
+      createMovieController: () => fakeCtrl,
+    };
+    const store = createWa2AppStore(runtime, { initialScreen: 'game' });
+    render(<App store={store} />);
+
+    // Start movie and verify AUTO benchmark & volume updates do NOT restart playback (M-U3)
+    act(() => {
+      store.getState().playMovie('mv000');
+    });
+    await waitFor(() => expect(startWasmOnCanvas).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      capturedOpts?.onAutoSdResolved?.(true);
+      store.getState().updateSettings((s) => ({ ...s, bgmVolume: 40 }));
+    });
+    expect(store.getState().settings.movieAutoSdResolved).toBe(true);
+    expect(startWasmOnCanvas).toHaveBeenCalledTimes(1);
+    expect(setVolume).toHaveBeenCalledWith(0.4);
+
+    // Decode error auto-finishes immediately (M-U2)
+    act(() => {
+      capturedOpts?.onError?.('decode failed', false);
+    });
+    expect(store.getState().movieStem).toBeNull();
+
+    // Missing archive auto-finishes after 1500ms notice instead of sticking forever (M-U2)
+    vi.useFakeTimers();
+    try {
+      startWasmOnCanvas.mockClear();
+      act(() => {
+        store.getState().playMovie('mv001');
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(startWasmOnCanvas).toHaveBeenCalledTimes(1);
+      act(() => {
+        capturedOpts?.onError?.('Movie archive not found', true);
+      });
+      expect(store.getState().movieStem).toBe('mv001');
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(store.getState().movieStem).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers App onBootReady until runtime.initialize() resolves and never fires on init rejection (M-P2)', async () => {
+    let resolveInit!: () => void;
+    const pendingInit = new Promise<void>((r) => {
+      resolveInit = r;
+    });
+    const base1 = createMockUiRuntime();
+    const runtimeOk = {
+      ...base1,
+      initialize: vi.fn(async () => {
+        await pendingInit;
+        return {
+          settings: store1.getState().settings,
+          aiSecrets: store1.getState().aiSecrets,
+          saves: {},
+          lockedSlots: [],
+          otaStatus: null,
+          offlinePack: store1.getState().offlinePack,
+          cloudSync: store1.getState().cloudSync,
+          assetsReady: false,
+          assetLabel: null,
+          preflightRows: [],
+        };
+      }),
+    };
+    const store1 = createWa2AppStore(runtimeOk, { initialScreen: 'title' });
+    const onBootReady = vi.fn();
+    render(<App store={store1} onBootReady={onBootReady} />);
+
+    // Must NOT fire synchronously or before initialize resolves
+    expect(onBootReady).not.toHaveBeenCalled();
+
+    act(() => {
+      resolveInit();
+    });
+    await waitFor(() => expect(onBootReady).toHaveBeenCalledTimes(1));
+
+    cleanup();
+
+    // Rejection path: onBootReady must NEVER be invoked so OTA rollback remains armed
+    const base2 = createMockUiRuntime();
+    const runtimeFail = {
+      ...base2,
+      initialize: vi.fn(async () => {
+        throw new Error('corrupt bundle init');
+      }),
+    };
+    const store2 = createWa2AppStore(runtimeFail, { initialScreen: 'title' });
+    const onBootReadyFail = vi.fn();
+    render(<App store={store2} onBootReady={onBootReadyFail} />);
+
+    await new Promise((r) => setTimeout(r, 60));
+    expect(onBootReadyFail).not.toHaveBeenCalled();
+  });
+
+  it('preserves legacy settings.json untouched when runLegacyMigrationIfNeeded reports an error (M-P3)', async () => {
+    const legacySettingsJson = JSON.stringify({
+      textSpeed: 60,
+      ai: { provider: 'gemini', apiKey: 'LEGACY_SECRET_DO_NOT_STRIP' },
+    });
+    const writeTextFileAtomic = vi.fn(async (_rel: string, _content: string) => {});
+    const fakePlatform = {
+      capabilities: {
+        platform: 'android',
+        supportsNativeOta: true,
+        supportsApkUpdate: true,
+        supportsOrientationLock: true,
+        supportsImmersiveMode: true,
+        supportsNativeFeedbackSheet: false,
+        supportsNativeFeedbackEmail: true,
+        supportsCorsBypassHttp: true,
+      },
+      appVersion: '2.0.0',
+      buildNumber: 200,
+      http: {
+        request: vi.fn(async () => ({ status: 200, headers: {}, body: new Uint8Array() })),
+      },
+      ota: null,
+      apkUpdater: null,
+      pickGameFolder: vi.fn(async () => null),
+      getResourceSource: vi.fn(async () => null),
+      readTextFile: vi.fn(async (rel: string) => (rel === 'settings.json' ? legacySettingsJson : null)),
+      writeTextFileAtomic,
+      readBinaryFile: vi.fn(async () => null),
+      writeBinaryFileAtomic: vi.fn(async () => {}),
+      deleteFile: vi.fn(async () => {}),
+      listFiles: vi.fn(async () => []),
+      secureGet: vi.fn(async () => null),
+      secureSet: vi.fn(async () => {}),
+      secureRemove: vi.fn(async () => {}),
+      authSession: vi.fn(async () => ({ callbackUrl: '' })),
+      setKeepAwake: vi.fn(async () => {}),
+      setOrientation: vi.fn(async () => {}),
+      setImmersive: vi.fn(async () => {}),
+      onLifecycleChange: vi.fn(() => () => {}),
+      onHardwareBack: vi.fn(() => () => {}),
+      downloadFile: vi.fn(async () => ({ size: 0, sha256: '' })),
+      cancelDownload: vi.fn(async () => false),
+      collectDiagnosticLog: vi.fn(async () => ''),
+      sendFeedback: vi.fn(async () => ({ launched: false, channel: 'none' })),
+      runLegacyMigrationIfNeeded: vi.fn(async () => ({
+        performed: false,
+        fromPlatform: 'android' as const,
+        migratedSecretCount: 0,
+        syncStatesNormalized: 0,
+        legacyVertexProjectReset: false,
+        error: 'Keystore temporarily locked',
+      })),
+    } as unknown as PlatformServices;
+
+    const runtime = createRealUiRuntime(fakePlatform);
+    const hydrated = vi.fn();
+    const payload = await runtime.initialize!({
+      getSettings: () => DEFAULT_SETTINGS_V2,
+      onHydrated: hydrated,
+      onCloudSyncChange: () => {},
+      onFuriganaReady: () => {},
+    });
+
+    // Parsed non-secret fields in memory, while NEVER writing/stripping settings.json on disk
+    expect(payload.settings.textSpeed).toBe(60);
+    expect(writeTextFileAtomic.mock.calls.filter(([p]) => p === 'settings.json')).toHaveLength(0);
+
+    // Even a subsequent persistSettings must NOT overwrite unmigrated legacy settings.json
+    await runtime.persistSettings!({ ...payload.settings, textSpeed: 80 });
+    expect(writeTextFileAtomic.mock.calls.filter(([p]) => p === 'settings.json')).toHaveLength(0);
+    runtime.dispose?.();
+  });
+
+  it('clears gallery blob cache on CgGalleryScreen unmount (M-U1) and exposes zero secrets via __wa2RuntimeBridge', () => {
+    const clearGalleryImageCache = vi.fn();
+    const base = createMockUiRuntime();
+    const runtime = { ...base, clearGalleryImageCache };
+    const store = createWa2AppStore(runtime, { initialScreen: 'cg' });
+    render(<App store={store} />);
+
+    // __wa2RuntimeBridge exposes only redacted diagnostics/state summary, zero secrets
+    const diagJson = JSON.stringify({
+      diag: window.__wa2RuntimeBridge?.getDiagnostics(),
+      summary: window.__wa2RuntimeBridge?.getStateSummary(),
+    });
+    expect(diagJson).not.toMatch(/apiKey|accessToken|serviceAccount|password|secret/i);
+
+    // Leaving CG gallery revokes gallery blob URLs cleanly
+    act(() => {
+      store.getState().navigate('title');
+    });
+    expect(clearGalleryImageCache).toHaveBeenCalledTimes(1);
   });
 });

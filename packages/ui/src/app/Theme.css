@@ -1130,6 +1130,8 @@ textarea {
 
 .wa2-game-screen--portrait {
   background: var(--wa2-night);
+  padding-top: var(--wa2-safe-top);
+  padding-bottom: var(--wa2-safe-bottom);
 }
 
 .wa2-game-content {
@@ -1379,6 +1381,7 @@ textarea {
 .wa2-portrait-choices-slot {
   position: absolute;
   z-index: 5;
+  overflow: hidden;
 }
 
 .wa2-landscape-choices-slot {
@@ -1398,8 +1401,14 @@ textarea {
 }
 
 .wa2-choices-wrap--portrait {
-  justify-content: flex-end;
+  justify-content: flex-start;
+  overflow-y: auto;
+  touch-action: pan-y;
   padding: 0;
+}
+
+.wa2-choices-wrap--portrait .wa2-choices-list {
+  margin-top: auto;
 }
 
 .wa2-choices-list {

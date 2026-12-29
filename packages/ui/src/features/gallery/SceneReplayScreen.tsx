@@ -41,6 +41,12 @@ export function SceneReplayScreen() {
 
   const [filter, setFilter] = useState<ReplayFilter>('ALL');
 
+  useEffect(() => {
+    return () => {
+      runtime.clearGalleryImageCache?.();
+    };
+  }, [runtime]);
+
   const gflags = runtime.engine.system.gflags;
   const allEntries = runtime.replayCatalog;
   const visibleEntries = filter === 'ALL' ? allEntries : allEntries.filter((e) => e.category === filter);

@@ -25,7 +25,28 @@ export function MovieOverlay() {
   const [mp4Url, setMp4Url] = useState<string | null>(null);
   const [movieError, setMovieError] = useState<string | null>(null);
 
+  // Keep latest settings/callbacks in a ref so AUTO benchmark updates (`autoSdResolved`)
+  // or volume changes never tear down and restart active movie playback.
+  const latestRef = useRef({
+    quality,
+    autoSdResolved,
+    bgmVolume,
+    finishMovie,
+    updateSettings,
+  });
+  latestRef.current = {
+    quality,
+    autoSdResolved,
+    bgmVolume,
+    finishMovie,
+    updateSettings,
+  };
+
   const hasRealMoviePipeline = typeof runtime.createMovieController === 'function';
+
+  useEffect(() => {
+    controllerRef.current?.setVolume(Math.max(0, Math.min(1, bgmVolume / 100)));
+  }, [bgmVolume]);
 
   useEffect(() => {
     if (!movieStem || !hasRealMoviePipeline) {
@@ -35,11 +56,15 @@ export function MovieOverlay() {
     }
 
     const ctrl = runtime.createMovieController?.() ?? null;
-    if (!ctrl) return;
+    if (!ctrl) {
+      const timer = setTimeout(() => latestRef.current.finishMovie(), 1500);
+      return () => clearTimeout(timer);
+    }
     controllerRef.current = ctrl;
     window.__wa2ActiveMovieStats = () => ctrl.getStats();
     let cancelled = false;
     let revokeMp4: (() => void) | null = null;
+    let errorFinishTimer: ReturnType<typeof setTimeout> | null = null;
 
     setMovieError(null);
     setMp4Url(null);
@@ -55,21 +80,34 @@ export function MovieOverlay() {
         return;
       }
       const canvas = canvasRef.current;
-      if (!canvas) return;
+      if (!canvas) {
+        latestRef.current.finishMovie();
+        return;
+      }
+      const snap = latestRef.current;
       ctrl.startWasmOnCanvas(canvas, {
         stem: movieStem,
-        quality,
-        autoSdResolved,
-        volume: Math.max(0, Math.min(1, bgmVolume / 100)),
+        quality: snap.quality,
+        autoSdResolved: snap.autoSdResolved,
+        volume: Math.max(0, Math.min(1, snap.bgmVolume / 100)),
         onAutoSdResolved: (recommendSd) => {
-          updateSettings((prev) => ({ ...prev, movieAutoSdResolved: recommendSd }));
+          latestRef.current.updateSettings((prev) => ({ ...prev, movieAutoSdResolved: recommendSd }));
         },
         onEnded: () => {
-          if (!cancelled) finishMovie();
+          if (!cancelled) latestRef.current.finishMovie();
         },
-        onError: (msg) => {
-          if (!cancelled) {
-            setMovieError(msg);
+        onError: (msg, unavailable) => {
+          if (cancelled) return;
+          setMovieError(msg);
+          if (errorFinishTimer) clearTimeout(errorFinishTimer);
+          // Match native MoviePlayer.kt: auto-complete immediately on decode/playback error,
+          // or after 1500 ms notice when optional movie archive is unavailable.
+          if (unavailable) {
+            errorFinishTimer = setTimeout(() => {
+              if (!cancelled) latestRef.current.finishMovie();
+            }, 1500);
+          } else {
+            latestRef.current.finishMovie();
           }
         },
       });
@@ -77,6 +115,10 @@ export function MovieOverlay() {
 
     return () => {
       cancelled = true;
+      if (errorFinishTimer) {
+        clearTimeout(errorFinishTimer);
+        errorFinishTimer = null;
+      }
       ctrl.stop();
       if (controllerRef.current === ctrl) {
         controllerRef.current = null;
@@ -86,7 +128,7 @@ export function MovieOverlay() {
       }
       revokeMp4?.();
     };
-  }, [movieStem, hasRealMoviePipeline, runtime, quality, autoSdResolved, bgmVolume, finishMovie, updateSettings]);
+  }, [movieStem, hasRealMoviePipeline, runtime]);
 
   if (!movieStem) return null;
 
@@ -108,6 +150,7 @@ export function MovieOverlay() {
               autoPlay
               playsInline
               onEnded={finishMovie}
+              onError={finishMovie}
             />
           ) : (
             <>

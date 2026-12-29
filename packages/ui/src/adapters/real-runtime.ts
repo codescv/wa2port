@@ -49,6 +49,7 @@ import {
   SaveStore,
   SettingsStore,
   WEB_OFFLINE_AI_PACK_REL_PATH,
+  normalizeSettingsV2,
   saveFileNameForSlot,
   type OtaStatus,
   type PlatformServices,
@@ -573,10 +574,13 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
   let offSync: (() => void) | null = null;
   let offVisibility: (() => void) | null = null;
 
-  // Bounded LRU cache of decoded real TGA image Blob URLs for CG/Replay galleries.
+  // Gallery thumbnail object URL cache: large enough (>= 320) to hold all 149 CG cards / 272 variants
+  // + 24 replay thumbnails simultaneously without revoking mounted `<img>` URLs mid-scroll; cleared on
+  // gallery unmount (`clearGalleryImageCache`) and asset unmount (`disposeMountedAssets`).
   const galleryBlobUrls = new Map<string, string>();
   const galleryBlobInflight = new Map<string, Promise<string | null>>();
-  const GALLERY_URL_MAX = 48;
+  const GALLERY_URL_MAX = 320;
+  let legacyMigrationFailed = false;
 
   const lastExplanationByKey = new Map<string, SentenceExplanation>();
 
@@ -1110,6 +1114,10 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
       return decodeTgaToBlobUrl('grp', file);
     },
 
+    clearGalleryImageCache(): void {
+      clearGalleryBlobUrls();
+    },
+
     async explainLine(line, opts): Promise<AiBreakdownData> {
       const activeSettings = opts.settings ?? currentSettings;
       const activeSecrets = opts.aiSecrets ?? currentSecrets;
@@ -1203,11 +1211,35 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
 
     async initialize(callbacks): Promise<RuntimeHydrationPayload> {
       await ensureEngineDataInstalled();
-      await platform.runLegacyMigrationIfNeeded().catch(() => {});
+      legacyMigrationFailed = false;
+      try {
+        const report = await platform.runLegacyMigrationIfNeeded();
+        if (report.error) {
+          legacyMigrationFailed = true;
+        }
+      } catch {
+        legacyMigrationFailed = true;
+      }
+
+      // If legacy migration failed, NEVER let SettingsStore.load() rewrite/strip legacy settings.json
+      // (it may still hold unmigrated v1.x ai.* secrets that must stay intact for retry on next launch).
+      const loadSettingsSafe = async (): Promise<SettingsV2> => {
+        if (!legacyMigrationFailed) {
+          return settingsStore.load().catch(() => DEFAULT_SETTINGS_V2);
+        }
+        const raw = await platform.readTextFile('settings.json').catch(() => null);
+        if (!raw) return DEFAULT_SETTINGS_V2;
+        try {
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          return normalizeSettingsV2(parsed).settings;
+        } catch {
+          return DEFAULT_SETTINGS_V2;
+        }
+      };
 
       const [loadedSettings, geminiKey, saJson, vertexToken, vertexKey, openAiKey, extraHeaders] =
         await Promise.all([
-          settingsStore.load().catch(() => DEFAULT_SETTINGS_V2),
+          loadSettingsSafe(),
           platform.secureGet(CANONICAL_SECRET_KEYS.aiGeminiApiKey).catch(() => null),
           platform.secureGet(CANONICAL_SECRET_KEYS.aiVertexServiceAccountJson).catch(() => null),
           platform.secureGet(CANONICAL_SECRET_KEYS.aiVertexAccessToken).catch(() => null),
@@ -1305,6 +1337,9 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
     persistSettings(settings: SettingsV2): Promise<void> {
       currentSettings = settings;
       Wa2I18n.applyPreference(settings.appLanguage);
+      if (legacyMigrationFailed) {
+        return Promise.resolve();
+      }
       return enqueuePersist(() => settingsStore.save(settings));
     },
 

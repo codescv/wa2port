@@ -10,9 +10,11 @@ createPlatformServices();
 
 const el = document.getElementById('root');
 if (el) {
-  mountWa2App(el);
-}
-
-if (isNativePlatform()) {
-  void Wa2PortOta.confirmBootHealthy().catch(() => {});
+  mountWa2App(el, {
+    onBootReady: () => {
+      if (isNativePlatform()) {
+        void Wa2PortOta.confirmBootHealthy().catch(() => {});
+      }
+    },
+  });
 }

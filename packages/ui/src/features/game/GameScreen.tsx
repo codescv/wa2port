@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { useAppStore, useStrings, useViewport } from '../../app/AppContext.js';
 import { IconFastForward, IconPlay, IconSparkles, IconVolume } from '../../components/Icons.js';
 import { AiBreakdownOverlay } from '../ai/AiBreakdownOverlay.js';
@@ -80,10 +80,57 @@ export function GameScreen() {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const showToast = useAppStore((s) => s.showToast);
 
+  const screenRef = useRef<HTMLDivElement | null>(null);
+  const portraitBarRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [barInteraction, setBarInteraction] = useState(0);
   const [barIdle, setBarIdle] = useState(false);
   const [barExpanded, setBarExpanded] = useState(true);
+  const [portraitInsets, setPortraitInsets] = useState<{ top: number; bottom: number }>({
+    top: 8,
+    bottom: 16,
+  });
+
+  const isPortraitViewport = vp.height > vp.width;
+
+  // Measure real safe-area top inset and rendered portrait QuickBar height (including
+  // `--wa2-safe-bottom` on Android gesture/3-button nav or iOS home indicator) so
+  // `GameLayout.portrait` never places choice cards behind the bottom QuickBar.
+  useLayoutEffect(() => {
+    if (!isPortraitViewport) return;
+    const measure = () => {
+      const screenEl = screenRef.current;
+      const barEl = portraitBarRef.current;
+      let safeTop = 0;
+      let safeBottom = 0;
+      if (screenEl && typeof window !== 'undefined') {
+        const cs = window.getComputedStyle(screenEl);
+        safeTop = Number.parseFloat(cs.paddingTop) || 0;
+        safeBottom = Number.parseFloat(cs.paddingBottom) || 0;
+      }
+      const barH = barEl ? barEl.getBoundingClientRect().height : 0;
+      const nextTop = Math.max(8, Math.ceil(safeTop));
+      const nextBottom = Math.max(
+        16,
+        barH > 0
+          ? Math.ceil(barH - GameLayout.HUD_HEIGHT_DP) + 4
+          : 16 + Math.ceil(safeBottom),
+      );
+      setPortraitInsets((prev) =>
+        prev.top === nextTop && prev.bottom === nextBottom
+          ? prev
+          : { top: nextTop, bottom: nextBottom },
+      );
+    };
+    measure();
+    const barEl = portraitBarRef.current;
+    if (barEl && typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(barEl);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, [isPortraitViewport, vp.width, vp.height, overlay]);
 
   // Attach StageRenderer & run vsync loop
   useEffect(() => {
@@ -314,13 +361,13 @@ export function GameScreen() {
     }
   };
 
-  // Compute exact Android GameLayout geometry
+  // Compute exact Android GameLayout geometry using live measured portrait safe-area & QuickBar height
   const isNovelMode = settings.windowMode === 'NOVEL' || stage.novelMode;
   const g = GameLayout.compute(
     vp.width,
     vp.height,
-    8,
-    16,
+    portraitInsets.top,
+    portraitInsets.bottom,
     TextScale.factor(settings.textScale),
     settings.lang,
     choices.length > 0,
@@ -409,6 +456,7 @@ export function GameScreen() {
 
   return (
     <div
+      ref={screenRef}
       className={`wa2-game-screen ${g.portrait ? 'wa2-game-screen--portrait' : 'wa2-game-screen--landscape'}`}
       data-testid="game-screen"
       data-orientation-mode={g.portrait ? 'portrait' : 'landscape'}
@@ -567,6 +615,7 @@ export function GameScreen() {
           }}
           sideWidthPx={g.side}
           topHeightPx={g.topBox}
+          portraitBarRef={portraitBarRef}
         />
       )}
 

@@ -29,7 +29,7 @@ export interface MovieStartOptions {
   readonly volume: number; // 0..1
   readonly onAutoSdResolved?: (recommendSd: boolean) => void;
   readonly onEnded: () => void;
-  readonly onError?: (message: string) => void;
+  readonly onError?: (message: string, unavailable: boolean) => void;
 }
 
 export interface ResolvedMovieSource {
@@ -120,6 +120,7 @@ export class MovieController {
   private worker: Worker | null = null;
   private ioHandle: WorkerIoClientHandle | null = null;
   private renderer: WebGlStageRenderer | null = null;
+  private glCtx: WebGL2RenderingContext | null = null;
   private audioCtx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
   private readonly activeSources = new Set<AudioBufferSourceNode>();
@@ -165,6 +166,13 @@ export class MovieController {
     return this.stats;
   }
 
+  setVolume(volume: number): void {
+    const clamped = Math.max(0, Math.min(1, volume));
+    if (this.gainNode) {
+      this.gainNode.gain.value = clamped;
+    }
+  }
+
   /** Resolves a loose MP4 URL (Range URL on native, Blob URL on Web) if present. */
   async resolveLooseMp4Url(stem: string): Promise<{ url: string; revoke: () => void; relPath: string } | null> {
     const resolved = resolveMovieSource(this.assets, stem, 'HD', null);
@@ -197,7 +205,7 @@ export class MovieController {
     if (!resolved || resolved.kind !== 'pak') {
       const msg = `Movie archive not found for stem "${opts.stem}"`;
       this.stats = { ...this.stats, stem: opts.stem, mode: 'idle', error: msg };
-      opts.onError?.(msg);
+      opts.onError?.(msg, true);
       return;
     }
 
@@ -219,12 +227,28 @@ export class MovieController {
     };
 
     try {
-      this.renderer = new WebGlStageRenderer({ isIos: this.isIos });
+      this.glCtx = null;
+      this.renderer = new WebGlStageRenderer({
+        isIos: this.isIos,
+        getContext: (c) => {
+          const gl = c.getContext('webgl2', {
+            alpha: false,
+            antialias: false,
+            depth: false,
+            stencil: false,
+            premultipliedAlpha: true,
+            preserveDrawingBuffer: false,
+            powerPreference: 'high-performance',
+          });
+          this.glCtx = gl;
+          return gl;
+        },
+      });
       this.renderer.attach(canvas);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.stats = { ...this.stats, error: msg };
-      opts.onError?.(msg);
+      opts.onError?.(msg, false);
       return;
     }
 
@@ -261,6 +285,24 @@ export class MovieController {
       if (this.stopped || this.sessionId !== mySession) return;
       const raw = ev.data;
       if (isWorkerIoReadRequest(raw) || isWorkerIoCancelRequest(raw)) return;
+      if (
+        typeof raw === 'object' &&
+        raw !== null &&
+        'sessionId' in raw &&
+        typeof (raw as { sessionId?: unknown }).sessionId === 'number' &&
+        (raw as { sessionId: number }).sessionId !== mySession
+      ) {
+        return;
+      }
+      if (
+        typeof raw === 'object' &&
+        raw !== null &&
+        'type' in raw &&
+        (raw as { type?: unknown }).type === 'audioPulled'
+      ) {
+        this.pullInflight = false;
+        return;
+      }
       const msg = raw as MovieWorkerMessage;
 
       switch (msg.type) {
@@ -274,6 +316,7 @@ export class MovieController {
           return;
         }
         case 'opened': {
+          if (msg.id !== mySession) return;
           this.opened = true;
           this.wallStartMs = performance.now();
           this.stats = {
@@ -314,7 +357,7 @@ export class MovieController {
         case 'error': {
           this.pullInflight = false;
           this.stats = { ...this.stats, error: msg.message };
-          opts.onError?.(msg.message);
+          opts.onError?.(msg.message, false);
           return;
         }
         default:
@@ -326,7 +369,7 @@ export class MovieController {
       if (this.stopped || this.sessionId !== mySession) return;
       const msg = err.message || 'Movie worker error';
       this.stats = { ...this.stats, error: msg };
-      opts.onError?.(msg);
+      opts.onError?.(msg, false);
     });
 
     const beginPipeline = () => {
@@ -466,14 +509,43 @@ export class MovieController {
     } satisfies MovieWorkerCommand);
   }
 
+  private requestAudioPull(targetPtsMs: number): void {
+    if (this.stopped || !this.worker || !this.opened || this.eof || this.pullInflight) return;
+    this.pullInflight = true;
+    this.worker.postMessage({
+      type: 'pullAudio',
+      targetPtsMs,
+    });
+  }
+
   private maybePullMore(): void {
     if (this.stopped || !this.opened || this.eof || this.pullInflight) return;
-    if (this.videoQueue.length >= 3) return;
     const clockMs = this.getClockMs();
+    const hasAudio = this.stats.sampleRate > 0 && this.stats.channels > 0;
+    const audioHeadroomSec =
+      hasAudio && this.audioCtx && this.audioOriginCtxTime !== null
+        ? this.nextAudioEndTime - this.audioCtx.currentTime
+        : hasAudio
+          ? 0
+          : Infinity;
+    // Keep >= 600 ms of audio scheduled even while waiting on a future video keyframe so audio never starves.
+    const needAudio = hasAudio && audioHeadroomSec < 0.6;
     const tailPts =
       this.videoQueue.length > 0 ? this.videoQueue[this.videoQueue.length - 1]!.ptsMs : this.stats.lastPtsMs;
-    if (this.videoQueue.length === 0 || tailPts < clockMs + 120) {
-      this.requestNextPull(clockMs);
+    const needVideo =
+      this.videoQueue.length < 4 && (this.videoQueue.length === 0 || tailPts < clockMs + 160);
+
+    if (needVideo) {
+      // Never report startup latency as video lag during the cold initial frames.
+      const pullTargetMs = this.stats.framesRendered < 3 ? 0 : clockMs;
+      this.requestNextPull(Math.max(0, pullTargetMs));
+      return;
+    }
+
+    // Video buffer is full or parked on a future keyframe: keep pumping audio independently
+    // without allocating unbounded YUV420p frames.
+    if (needAudio && this.videoQueue.length < 16) {
+      this.requestAudioPull(Math.max(0, clockMs + 500));
     }
   }
 
@@ -551,6 +623,14 @@ export class MovieController {
       this.renderer.clearMovieFrame();
       this.renderer.detach();
       this.renderer = null;
+    }
+    if (this.glCtx) {
+      try {
+        this.glCtx.getExtension('WEBGL_lose_context')?.loseContext();
+      } catch {
+        // Ignore if context already lost or extension unavailable.
+      }
+      this.glCtx = null;
     }
     this.videoQueue = [];
     this.pullInflight = false;
