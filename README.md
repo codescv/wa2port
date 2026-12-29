@@ -110,6 +110,10 @@ Comprehensive reverse-engineering and architecture documentation (in Simplified 
 - **[`docs/build-and-test.md`](docs/build-and-test.md)** — Build, test, FFmpeg rebuild, and Android deployment guide
 - **[`docs/WA2_LSCR_Spec.md`](docs/WA2_LSCR_Spec.md)** — English quick-reference sheet for the LSCR bytecode VM and font range tables
 
+## iOS
+
+The native iOS Xcode project lives under [`ios/`](ios/README.md) (`com.wa2port.ios`, Swift 5, iOS 17+, independent version line `ios-vX.Y.Z`). It shares the portable C++20 engine core, Objective-C++ bridge, embedded LGPL FFmpeg 7.0.2 ASF decoder subset, Metal stage renderer, `AVAudioEngine` mixer, cloud save sync, and AI Japanese learning overlay.
+
 ## License
 
 - Engine source code (`:core` and `:app`): **[MIT License](LICENSE)**.

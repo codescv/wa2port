@@ -16,3 +16,9 @@ __pycache__/
 /app/.cxx/
 **/.cxx/
 /**/.kotlin/
+/ios/build/
+/ios/output/
+/ios/DerivedData/
+/ios/Config/Signing.local.xcconfig
+*.xcresult
+*.ipa

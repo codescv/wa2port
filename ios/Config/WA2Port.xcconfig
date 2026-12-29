@@ -1,0 +1,9 @@
+// WA2Port iOS app settings (WA2Port target, Debug + Release).
+// iOS keeps its own version line independent of the Android app.
+MARKETING_VERSION = 1.4.33
+CURRENT_PROJECT_VERSION = 42
+PRODUCT_BUNDLE_IDENTIFIER = com.wa2port.ios
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+
+// Optional git-ignored local overrides (see Signing.local.xcconfig.example).
+#include? "Signing.local.xcconfig"
