@@ -14,16 +14,29 @@ import {
 } from './movie-wasm-module.js';
 import type { MovieWorkerMessage, Yuv420Frame } from './protocol.js';
 
-/** Lag threshold (ms) above which video skips to the next keyframe. */
-export const VIDEO_CATCHUP_LAG_MS = 100;
-/** Audio read-ahead horizon (ms) when pulling at `targetPtsMs`. */
-export const AUDIO_READAHEAD_MS = 200;
+/** Lag threshold (ms) above which video decodes-and-discards without copying YUV planes. */
+export const VIDEO_DECODE_DISCARD_LAG_MS = 100;
+/** Lag threshold (ms) above which video flushes and skips ahead to the next keyframe. */
+export const VIDEO_CATCHUP_LAG_MS = 1000;
+/** Minimum video frames emitted before lag-triggered skip/discard is allowed (cold-start guard). */
+export const VIDEO_KEYFRAME_SKIP_MIN_FRAMES = 5;
+/** Maximum frames decoded-and-discarded inside a single `pull()` call. */
+export const MAX_DISCARD_PER_PULL = 6;
+/** Audio read-ahead horizon (ms) kept ahead of target/emitted video PTS. */
+export const AUDIO_READAHEAD_MS = 500;
+/** Hard cap on queued undemuxed-ahead video packets while draining audio. */
+export const MAX_VIDEO_QUEUE_PACKETS = 64;
+/** Soft PTS-span cap (ms) on queued video packets while draining audio. */
+export const MAX_VIDEO_QUEUE_SPAN_MS = 1500;
+
+const MAX_EMPTY_AUDIO_PACKETS_BEFORE_ADVANCE = 8;
 
 export type MovieReaderFactory = (path: string, fileSize: number) => AsyncRangeReader;
 export type MovieModuleLoader = () => Promise<Wa2MovieEmscriptenModule>;
 export type MovieMessageEmitter = (msg: MovieWorkerMessage, transfer?: Transferable[]) => void;
 
 interface ActiveSession {
+  readonly sessionId: number;
   demuxer: AsfDemuxer;
   video: WasmVideoDecoder;
   audio: WasmAudioDecoder | null;
@@ -34,8 +47,12 @@ interface ActiveSession {
   audioDrained: boolean;
   lastVideoPtsMs: number;
   lastAudioPtsMs: number;
+  framesEmitted: number;
   eofEmitted: boolean;
   skippedVideoPackets: number;
+  discardedVideoFrames: number;
+  peakVideoQueueLength: number;
+  consecutiveEmptyAudioPackets: number;
 }
 
 /**
@@ -43,6 +60,11 @@ interface ActiveSession {
  * (`movie-worker.ts`) and headless Node/Vitest tests.
  * Reads bytes exclusively through the injected `MovieReaderFactory` (backed by
  * the main-thread I/O proxy in worker mode — zero direct worker `fetch()`).
+ *
+ * Audio decoding is decoupled from video decode/skip: queued audio packets are
+ * emitted continuously during video discard/keyframe-skip loops and bridged up
+ * to `max(targetPtsMs, emittedVideoPtsMs) + AUDIO_READAHEAD_MS` so audio never
+ * starves when a controller pauses video pulls waiting for a skipped keyframe.
  */
 export class MovieRuntime {
   private readonly loadModule: MovieModuleLoader;
@@ -52,6 +74,7 @@ export class MovieRuntime {
   private readonly prefetchWindowBytes: number;
   private modulePromise: Promise<Wa2MovieEmscriptenModule> | null = null;
   private session: ActiveSession | null = null;
+  private generation = 0;
 
   constructor(opts: {
     loadModule: MovieModuleLoader;
@@ -71,6 +94,26 @@ export class MovieRuntime {
     return this.session?.skippedVideoPackets ?? 0;
   }
 
+  get discardedVideoFrames(): number {
+    return this.session?.discardedVideoFrames ?? 0;
+  }
+
+  get videoQueueLength(): number {
+    return this.session?.videoQueue.length ?? 0;
+  }
+
+  get peakVideoQueueLength(): number {
+    return this.session?.peakVideoQueueLength ?? 0;
+  }
+
+  get activeSessionId(): number | null {
+    return this.session?.sessionId ?? null;
+  }
+
+  private isCurrent(s: ActiveSession, gen: number): boolean {
+    return this.generation === gen && this.session === s;
+  }
+
   private getModule(): Promise<Wa2MovieEmscriptenModule> {
     if (!this.modulePromise) {
       this.modulePromise = this.loadModule();
@@ -80,10 +123,13 @@ export class MovieRuntime {
 
   async open(id: number, path: string, fileSize: number): Promise<void> {
     this.close();
+    const gen = ++this.generation;
     const [mod, demuxer] = await Promise.all([
       this.getModule(),
       AsfDemuxer.open(this.createReader(path, fileSize), this.prefetchWindowBytes),
     ]);
+    if (this.generation !== gen) return;
+
     const vs = demuxer.header.video;
     if (!vs) {
       throw new Error(`No video stream found in ${path}`);
@@ -109,6 +155,7 @@ export class MovieRuntime {
     }
 
     this.session = {
+      sessionId: id,
       demuxer,
       video,
       audio,
@@ -119,8 +166,12 @@ export class MovieRuntime {
       audioDrained: audio === null,
       lastVideoPtsMs: -Infinity,
       lastAudioPtsMs: -Infinity,
+      framesEmitted: 0,
       eofEmitted: false,
       skippedVideoPackets: 0,
+      discardedVideoFrames: 0,
+      peakVideoQueueLength: 0,
+      consecutiveEmptyAudioPackets: 0,
     };
 
     this.emit({
@@ -136,30 +187,76 @@ export class MovieRuntime {
     });
   }
 
-  private async demuxUntil(
-    s: ActiveSession,
-    want: 'video' | 'audio',
-  ): Promise<AsfPacket | null> {
-    const q = want === 'video' ? s.videoQueue : s.audioQueue;
-    while (q.length === 0) {
-      if (s.demuxEof) return null;
+  private isVideoQueueFull(s: ActiveSession): boolean {
+    const len = s.videoQueue.length;
+    if (len >= MAX_VIDEO_QUEUE_PACKETS) return true;
+    if (len >= 2) {
+      const span = s.videoQueue[len - 1]!.ptsMs - s.videoQueue[0]!.ptsMs;
+      if (span >= MAX_VIDEO_QUEUE_SPAN_MS) return true;
+    }
+    return false;
+  }
+
+  private pushVideoPacket(s: ActiveSession, pkt: AsfPacket): void {
+    if (s.videoDrained) return;
+    s.videoQueue.push(pkt);
+    if (s.videoQueue.length > s.peakVideoQueueLength) {
+      s.peakVideoQueueLength = s.videoQueue.length;
+    }
+  }
+
+  private async demuxNextVideo(s: ActiveSession, gen: number): Promise<AsfPacket | null> {
+    while (s.videoQueue.length === 0) {
+      if (s.demuxEof || !this.isCurrent(s, gen)) return null;
       const pkt = await s.demuxer.nextPacket();
+      if (!this.isCurrent(s, gen)) return null;
       if (!pkt) {
         s.demuxEof = true;
         return null;
       }
       if (pkt.kind === 'video') {
-        s.videoQueue.push(pkt);
-      } else if (pkt.kind === 'audio' && s.audio) {
+        this.pushVideoPacket(s, pkt);
+      } else if (pkt.kind === 'audio' && s.audio && !s.audioDrained) {
         s.audioQueue.push(pkt);
       }
     }
-    return q.shift()!;
+    return s.videoQueue.shift()!;
   }
 
-  private emitAudioFrame(s: ActiveSession, frame: DecodedAudioFrame): void {
-    if (frame.nbSamples <= 0) return;
-    s.lastAudioPtsMs = frame.ptsMs;
+  /**
+   * Returns the next audio packet, `'eof'` when demuxer is exhausted, or
+   * `'paused'` when `videoQueue` reached its safety bound (so audio is NOT
+   * falsely marked drained while video still has queued frames to consume).
+   */
+  private async demuxNextAudio(
+    s: ActiveSession,
+    gen: number,
+  ): Promise<AsfPacket | 'eof' | 'paused'> {
+    if (s.audioQueue.length > 0) {
+      return s.audioQueue.shift()!;
+    }
+    while (s.audioQueue.length === 0) {
+      if (s.demuxEof || !this.isCurrent(s, gen)) return 'eof';
+      if (!s.videoDrained && this.isVideoQueueFull(s)) return 'paused';
+      const pkt = await s.demuxer.nextPacket();
+      if (!this.isCurrent(s, gen)) return 'eof';
+      if (!pkt) {
+        s.demuxEof = true;
+        return 'eof';
+      }
+      if (pkt.kind === 'audio' && s.audio && !s.audioDrained) {
+        s.audioQueue.push(pkt);
+      } else if (pkt.kind === 'video') {
+        this.pushVideoPacket(s, pkt);
+      }
+    }
+    return s.audioQueue.shift()!;
+  }
+
+  private emitAudioFrame(s: ActiveSession, gen: number, frame: DecodedAudioFrame): void {
+    if (frame.nbSamples <= 0 || !this.isCurrent(s, gen)) return;
+    const durationMs = frame.sampleRate > 0 ? (frame.nbSamples * 1000) / frame.sampleRate : 0;
+    s.lastAudioPtsMs = Math.max(s.lastAudioPtsMs, frame.ptsMs + durationMs);
     this.emit(
       {
         type: 'audioChunk',
@@ -167,48 +264,117 @@ export class MovieRuntime {
         sampleRate: frame.sampleRate,
         channels: frame.channels,
         pcmInterleavedF32: frame.interleavedF32,
+        sessionId: s.sessionId,
       },
       [frame.interleavedF32.buffer],
     );
   }
 
-  private async drainAudioAhead(s: ActiveSession, horizonMs: number): Promise<void> {
-    if (!s.audio || s.audioDrained) return;
-    while (s.lastAudioPtsMs < horizonMs) {
+  private decodeAudioPacket(s: ActiveSession, gen: number, pkt: AsfPacket): void {
+    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) return;
+    const sr = s.audio.send(pkt.data, pkt.ptsMs);
+    if (sr < 0) {
+      // Advance audio clock past failed packet so drainAudioAhead never loops indefinitely.
+      s.lastAudioPtsMs = Math.max(s.lastAudioPtsMs, pkt.ptsMs);
+      s.consecutiveEmptyAudioPackets = 0;
+      return;
+    }
+    let produced = 0;
+    let chunkPts = pkt.ptsMs;
+    let decoded = s.audio.receiveInterleaved(chunkPts);
+    while (decoded !== null) {
+      if (decoded.nbSamples > 0) produced++;
+      this.emitAudioFrame(s, gen, decoded);
+      if (decoded.sampleRate > 0) {
+        chunkPts = decoded.ptsMs + (decoded.nbSamples * 1000) / decoded.sampleRate;
+      }
+      decoded = s.audio.receiveInterleaved(chunkPts);
+    }
+    if (produced > 0) {
+      s.consecutiveEmptyAudioPackets = 0;
+    } else {
+      s.consecutiveEmptyAudioPackets++;
+      if (s.consecutiveEmptyAudioPackets >= MAX_EMPTY_AUDIO_PACKETS_BEFORE_ADVANCE) {
+        s.lastAudioPtsMs = Math.max(s.lastAudioPtsMs, pkt.ptsMs);
+        s.consecutiveEmptyAudioPackets = 0;
+      }
+    }
+  }
+
+  /** Synchronously decodes and emits all audio packets already sitting in `s.audioQueue`. */
+  private drainQueuedAudio(s: ActiveSession, gen: number): void {
+    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) return;
+    let decoded = s.audio.receiveInterleaved(
+      Number.isFinite(s.lastAudioPtsMs) ? s.lastAudioPtsMs : 0,
+    );
+    while (decoded !== null) {
+      this.emitAudioFrame(s, gen, decoded);
+      decoded = s.audio.receiveInterleaved(
+        Number.isFinite(s.lastAudioPtsMs) ? s.lastAudioPtsMs : 0,
+      );
+    }
+    while (s.audioQueue.length > 0 && this.isCurrent(s, gen) && !s.audioDrained) {
+      const pkt = s.audioQueue.shift()!;
+      this.decodeAudioPacket(s, gen, pkt);
+    }
+  }
+
+  private async drainAudioAhead(
+    s: ActiveSession,
+    gen: number,
+    horizonMs: number,
+  ): Promise<void> {
+    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) return;
+    while (s.lastAudioPtsMs < horizonMs && this.isCurrent(s, gen)) {
       // Drain any already-buffered WMAv2 superframes first.
       let decoded = s.audio.receiveInterleaved(
         Number.isFinite(s.lastAudioPtsMs) ? s.lastAudioPtsMs : 0,
       );
       if (decoded) {
-        this.emitAudioFrame(s, decoded);
+        this.emitAudioFrame(s, gen, decoded);
         continue;
       }
-      const pkt = await this.demuxUntil(s, 'audio');
-      if (!pkt) {
+      const next = await this.demuxNextAudio(s, gen);
+      if (!this.isCurrent(s, gen)) return;
+      if (next === 'paused') {
+        // Video queue is full; wait for video consumption to advance before demuxing more.
+        return;
+      }
+      if (next === 'eof') {
         s.audio.send(null, 0);
         while (
           (decoded = s.audio.receiveInterleaved(
             Number.isFinite(s.lastAudioPtsMs) ? s.lastAudioPtsMs : 0,
           )) !== null
         ) {
-          this.emitAudioFrame(s, decoded);
+          this.emitAudioFrame(s, gen, decoded);
         }
         s.audioDrained = true;
+        s.lastAudioPtsMs = Infinity;
         return;
       }
-      const sr = s.audio.send(pkt.data, pkt.ptsMs);
-      if (sr < 0) continue;
-      let chunkPts = pkt.ptsMs;
-      while ((decoded = s.audio.receiveInterleaved(chunkPts)) !== null) {
-        this.emitAudioFrame(s, decoded);
-        if (decoded.sampleRate > 0) {
-          chunkPts = decoded.ptsMs + (decoded.nbSamples * 1000) / decoded.sampleRate;
-        }
-      }
+      this.decodeAudioPacket(s, gen, next);
     }
   }
 
-  private emitVideoFrame(s: ActiveSession, frame: DecodedYuvFrame, decodeMs: number): void {
+  /**
+   * Pumps audio independently of video decoding up to `targetPtsMs + AUDIO_READAHEAD_MS`.
+   * Safe to invoke while the caller is waiting on a future video frame PTS.
+   */
+  async pullAudio(targetPtsMs: number): Promise<void> {
+    const s = this.session;
+    const gen = this.generation;
+    if (!s || s.eofEmitted) return;
+    await this.drainAudioAhead(s, gen, targetPtsMs + AUDIO_READAHEAD_MS);
+  }
+
+  private emitVideoFrame(
+    s: ActiveSession,
+    gen: number,
+    frame: DecodedYuvFrame,
+    decodeMs: number,
+  ): void {
+    if (!this.isCurrent(s, gen)) return;
     const sarNum = frame.sarNum > 0 ? frame.sarNum : s.demuxer.sarNum;
     const sarDen = frame.sarDen > 0 ? frame.sarDen : s.demuxer.sarDen;
     const yuv: Yuv420Frame = {
@@ -224,12 +390,14 @@ export class MovieRuntime {
       v: frame.v,
     };
     s.lastVideoPtsMs = frame.ptsMs;
+    s.framesEmitted++;
     this.emit(
       {
         type: 'videoFrame',
         frame: yuv,
         decodeMs,
         isKeyframe: frame.isKeyframe,
+        sessionId: s.sessionId,
       },
       [frame.y.buffer, frame.u.buffer, frame.v.buffer],
     );
@@ -237,20 +405,28 @@ export class MovieRuntime {
 
   async pull(targetPtsMs: number, skipToNextKeyframe: boolean): Promise<void> {
     const s = this.session;
+    const gen = this.generation;
     if (!s || s.eofEmitted) return;
 
-    await this.drainAudioAhead(s, targetPtsMs + AUDIO_READAHEAD_MS);
+    await this.drainAudioAhead(s, gen, targetPtsMs + AUDIO_READAHEAD_MS);
+    if (!this.isCurrent(s, gen) || s.eofEmitted) return;
 
-    let skipping =
-      skipToNextKeyframe ||
-      (Number.isFinite(s.lastVideoPtsMs) && targetPtsMs - s.lastVideoPtsMs > VIDEO_CATCHUP_LAG_MS);
+    const lagMs = Number.isFinite(s.lastVideoPtsMs) ? targetPtsMs - s.lastVideoPtsMs : 0;
+    const warmedUp = s.framesEmitted >= VIDEO_KEYFRAME_SKIP_MIN_FRAMES;
+    let skipping = skipToNextKeyframe || (warmedUp && lagMs > VIDEO_CATCHUP_LAG_MS);
+    const allowDecodeDiscard = warmedUp && !skipping && lagMs > VIDEO_DECODE_DISCARD_LAG_MS;
+    let discarded = 0;
 
     if (!s.videoDrained) {
       if (skipping) {
         s.video.flush();
       }
       for (;;) {
-        const pkt = await this.demuxUntil(s, 'video');
+        const pkt = await this.demuxNextVideo(s, gen);
+        if (!this.isCurrent(s, gen)) return;
+        // Emit any interleaved audio encountered while demuxing/skipping immediately.
+        this.drainQueuedAudio(s, gen);
+
         if (!pkt) {
           const t0 = this.now();
           s.video.send(null, 0, false);
@@ -258,7 +434,7 @@ export class MovieRuntime {
             Number.isFinite(s.lastVideoPtsMs) ? s.lastVideoPtsMs : 0,
           );
           if (drained) {
-            this.emitVideoFrame(s, drained, this.now() - t0);
+            this.emitVideoFrame(s, gen, drained, this.now() - t0);
             break;
           }
           s.videoDrained = true;
@@ -274,19 +450,43 @@ export class MovieRuntime {
         const t0 = this.now();
         const sr = s.video.send(pkt.data, pkt.ptsMs, pkt.isKeyframe);
         if (sr < 0) continue;
-        const frame = s.video.receive(pkt.ptsMs);
-        if (frame) {
-          this.emitVideoFrame(s, frame, this.now() - t0);
-          break;
+        if (s.video.receiveRaw() !== 1) continue;
+
+        const framePts = s.video.currentPtsMs(pkt.ptsMs);
+        if (
+          allowDecodeDiscard &&
+          discarded < MAX_DISCARD_PER_PULL &&
+          framePts < targetPtsMs - VIDEO_DECODE_DISCARD_LAG_MS
+        ) {
+          // Moderate lag (100..1000 ms): keep reference state updated without copying YUV planes.
+          s.lastVideoPtsMs = framePts;
+          s.discardedVideoFrames++;
+          discarded++;
+          continue;
         }
+
+        const frame = s.video.copyCurrentFrame(framePts);
+        const decodeMs = this.now() - t0;
+
+        // Bridge audio up to the emitted video frame PTS (+ readahead) before reporting the
+        // frame so callers that pause video pulls until a future keyframe PTS never starve audio.
+        if (frame.ptsMs > targetPtsMs) {
+          await this.drainAudioAhead(s, gen, frame.ptsMs + AUDIO_READAHEAD_MS);
+          if (!this.isCurrent(s, gen)) return;
+        }
+
+        this.emitVideoFrame(s, gen, frame, decodeMs);
+        break;
       }
     }
 
-    if (s.videoDrained && !s.eofEmitted) {
+    if (s.videoDrained && !s.eofEmitted && this.isCurrent(s, gen)) {
       // Flush any trailing audio packets before declaring EOF.
-      await this.drainAudioAhead(s, Infinity);
-      s.eofEmitted = true;
-      this.emit({ type: 'eof' });
+      await this.drainAudioAhead(s, gen, Infinity);
+      if (this.isCurrent(s, gen) && !s.eofEmitted) {
+        s.eofEmitted = true;
+        this.emit({ type: 'eof', sessionId: s.sessionId });
+      }
     }
   }
 
@@ -303,6 +503,7 @@ export class MovieRuntime {
   }
 
   close(): void {
+    this.generation++;
     if (!this.session) return;
     this.session.video.close();
     this.session.audio?.close();

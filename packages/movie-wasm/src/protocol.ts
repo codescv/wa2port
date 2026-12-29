@@ -56,11 +56,11 @@ export type MovieWorkerMessage =
       sampleRate: number;
       channels: number;
     }
-  | { type: 'videoFrame'; frame: Yuv420Frame; decodeMs: number; isKeyframe: boolean }
-  | { type: 'audioChunk'; ptsMs: number; sampleRate: number; channels: number; pcmInterleavedF32: Float32Array }
+  | { type: 'videoFrame'; frame: Yuv420Frame; decodeMs: number; isKeyframe: boolean; sessionId?: number }
+  | { type: 'audioChunk'; ptsMs: number; sampleRate: number; channels: number; pcmInterleavedF32: Float32Array; sessionId?: number }
   | { type: 'benchmarkResult'; framesDecoded: number; avgMs: number; p95Ms: number; recommendSd: boolean }
-  | { type: 'eof' }
-  | { type: 'error'; message: string }
+  | { type: 'eof'; sessionId?: number }
+  | { type: 'error'; message: string; sessionId?: number }
   | WorkerIoReadRequest;
 
 /** Main Thread -> Audio Decode Worker commands (streaming Vorbis WASM / TS WAV). */

@@ -39,9 +39,23 @@ export interface WorkerIoClientHandle {
   detach(): void;
 }
 
+/**
+ * Optional extension of `ResourceSource` that accepts a best-effort
+ * `AbortSignal` as a 4th argument on `readRange` so cancelled proxy reads can
+ * abort underlying network fetches without wasting bandwidth.
+ */
+export interface AbortableResourceSource extends ResourceSource {
+  readRange(
+    relPath: string,
+    offset: number,
+    length: number,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<Uint8Array>;
+}
+
 interface AttachedClient {
   readonly endpoint: WorkerIoMessageEndpoint;
-  readonly inflight: Map<number, { cancelled: boolean }>;
+  readonly inflight: Map<number, { cancelled: boolean; readonly controller: AbortController }>;
   readonly listener: (ev: MessageEvent<unknown>) => void;
   detached: boolean;
   peakInflight: number;
@@ -184,6 +198,7 @@ export class MainThreadIoProxyServer {
       if (!token.cancelled) {
         token.cancelled = true;
         client.cancelled++;
+        token.controller.abort();
       }
     }
   }
@@ -208,6 +223,7 @@ export class MainThreadIoProxyServer {
       if (token && !token.cancelled) {
         token.cancelled = true;
         client.cancelled++;
+        token.controller.abort();
       }
       return;
     }
@@ -242,15 +258,17 @@ export class MainThreadIoProxyServer {
       return;
     }
 
-    const token = { cancelled: false };
+    const token = { cancelled: false, controller: new AbortController() };
     client.inflight.set(req.id, token);
     if (client.inflight.size > client.peakInflight) {
       client.peakInflight = client.inflight.size;
     }
     client.totalReads++;
 
-    void this.source
-      .readRange(req.path, req.offset, req.length)
+    // Pass `{ signal }` as a best-effort 4th arg; 3-arg ResourceSource implementations ignore it.
+    const abortableSource = this.source as AbortableResourceSource;
+    void abortableSource
+      .readRange(req.path, req.offset, req.length, { signal: token.controller.signal })
       .then(
         (bytes) => {
           client.inflight.delete(req.id);

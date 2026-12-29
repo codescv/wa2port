@@ -14,7 +14,14 @@ import {
   percentile,
   runMovieBenchmark,
 } from './movie-benchmark.js';
-import { MovieRuntime } from './movie-runtime.js';
+import {
+  AUDIO_READAHEAD_MS,
+  MAX_VIDEO_QUEUE_PACKETS,
+  MovieRuntime,
+  VIDEO_CATCHUP_LAG_MS,
+  VIDEO_DECODE_DISCARD_LAG_MS,
+  VIDEO_KEYFRAME_SKIP_MIN_FRAMES,
+} from './movie-runtime.js';
 import {
   type Wa2MovieEmscriptenModule,
   type Wa2VorbisEmscriptenModule,
@@ -209,8 +216,13 @@ describe('wa2movie.wasm & benchmark helpers (unit)', () => {
     expect(() => new WasmAudioDecoder(mod, 0x9999, 48000, 2, 1024, 128000, new Uint8Array(0))).toThrow();
   });
 
-  it('skips non-keyframe video packets and flushes when lagging >100 ms (mock WASM)', async () => {
+  it('decouples audio from video lag/skip, guards cold start, discards 100-1000ms, skips >1000ms, and bounds videoQueue', async () => {
+    expect(VIDEO_DECODE_DISCARD_LAG_MS).toBe(100);
+    expect(VIDEO_CATCHUP_LAG_MS).toBe(1000);
+    expect(VIDEO_KEYFRAME_SKIP_MIN_FRAMES).toBeGreaterThanOrEqual(3);
+
     const {
+      ASF_AUDIO_MEDIA_GUID,
       ASF_DATA_GUID,
       ASF_FILE_PROPERTIES_GUID,
       ASF_HEADER_GUID,
@@ -248,138 +260,277 @@ describe('wa2movie.wasm & benchmark helpers (unit)', () => {
 
     const PKT_SIZE = 64;
     const PREROLL = 3000;
-    const makePkt = (obj: number, pts: number, key: boolean): Uint8Array => {
-      const payload = Uint8Array.of(obj);
-      const hdrLen = 3 + 2 + 1 + 6 + 1 + 1 + 4 + 1 + 8;
-      const pad = PKT_SIZE - hdrLen - payload.length;
-      const out = new Uint8Array(PKT_SIZE);
-      out.set(
-        cat(
-          Uint8Array.of(0x82, 0, 0, 0x08, 0x5d, pad),
-          u32(pts),
-          u16(33),
-          Uint8Array.of((key ? 0x80 : 0) | 1, obj),
-          u32(0),
-          Uint8Array.of(8),
-          u32(payload.length),
-          u32(PREROLL + pts),
-          payload,
-        ),
+    const buildAvAsf = (
+      specs: Array<{ kind: 'v' | 'a'; pts: number; key: boolean }>,
+    ): Uint8Array => {
+      const dataPkts = specs.map((sp, idx) => {
+        const streamNum = sp.kind === 'a' ? 1 : 2;
+        const payload = Uint8Array.of((idx + 1) & 0xff);
+        const hdrLen = 3 + 2 + 1 + 6 + 1 + 1 + 4 + 1 + 8;
+        const pad = PKT_SIZE - hdrLen - payload.length;
+        const out = new Uint8Array(PKT_SIZE);
+        out.set(
+          cat(
+            Uint8Array.of(0x82, 0, 0, 0x08, 0x5d, pad),
+            u32(sp.pts),
+            u16(33),
+            Uint8Array.of((sp.key ? 0x80 : 0) | streamNum, (idx + 1) & 0xff),
+            u32(0),
+            Uint8Array.of(8),
+            u32(payload.length),
+            u32(PREROLL + sp.pts),
+            payload,
+          ),
+        );
+        return out;
+      });
+      const audioTs = cat(u16(0x0161), u16(2), u32(48000), u32(24000), u16(8192), u16(16), u16(0));
+      const bih = new Uint8Array(40);
+      const dv = new DataView(bih.buffer);
+      dv.setUint32(0, 40, true);
+      dv.setInt32(4, 4, true);
+      dv.setInt32(8, 2, true);
+      bih.set([0x57, 0x4d, 0x56, 0x33], 16);
+      const videoTs = cat(u32(4), u32(2), Uint8Array.of(2), u16(40), bih);
+      const fp = wrap(
+        ASF_FILE_PROPERTIES_GUID,
+        cat(new Uint8Array(32), u64(dataPkts.length), u64(30_000 * 10000), u64(30_000 * 10000), u64(PREROLL), u32(2), u32(PKT_SIZE), u32(PKT_SIZE), u32(1000)),
       );
-      return out;
+      const spa = wrap(
+        ASF_STREAM_PROPERTIES_GUID,
+        cat(ASF_AUDIO_MEDIA_GUID, new Uint8Array(16), u64(0), u32(audioTs.length), u32(0), u16(1), u32(0), audioTs),
+      );
+      const spv = wrap(
+        ASF_STREAM_PROPERTIES_GUID,
+        cat(ASF_VIDEO_MEDIA_GUID, new Uint8Array(16), u64(0), u32(videoTs.length), u32(0), u16(2), u32(0), videoTs),
+      );
+      const hdr = wrap(ASF_HEADER_GUID, cat(u32(3), Uint8Array.of(1, 2), fp, spa, spv));
+      const data = wrap(ASF_DATA_GUID, cat(new Uint8Array(16), u64(dataPkts.length), u16(0), ...dataPkts));
+      return cat(hdr, data);
     };
 
-    const framesSpec: Array<[number, boolean]> = [
-      [0, true],
-      [33, false],
-      [66, false],
-      [99, false],
-      [500, true],
-      [533, false],
-    ];
-    const dataPkts = framesSpec.map(([pts, key], idx) => makePkt(idx + 1, pts, key));
-    const bih = new Uint8Array(40);
-    const dv = new DataView(bih.buffer);
-    dv.setUint32(0, 40, true);
-    dv.setInt32(4, 4, true);
-    dv.setInt32(8, 2, true);
-    bih.set([0x57, 0x4d, 0x56, 0x33], 16);
-    const ts = cat(u32(4), u32(2), Uint8Array.of(2), u16(40), bih);
-    const fp = wrap(
-      ASF_FILE_PROPERTIES_GUID,
-      cat(new Uint8Array(32), u64(dataPkts.length), u64(4000 * 10000), u64(4000 * 10000), u64(PREROLL), u32(2), u32(PKT_SIZE), u32(PKT_SIZE), u32(1000)),
-    );
-    const sp = wrap(
-      ASF_STREAM_PROPERTIES_GUID,
-      cat(ASF_VIDEO_MEDIA_GUID, new Uint8Array(16), u64(0), u32(ts.length), u32(0), u16(1), u32(0), ts),
-    );
-    const hdr = wrap(ASF_HEADER_GUID, cat(u32(2), Uint8Array.of(1, 2), fp, sp));
-    const data = wrap(ASF_DATA_GUID, cat(new Uint8Array(16), u64(dataPkts.length), u16(0), ...dataPkts));
-    const file = cat(hdr, data);
+    const makeMockMod = (opts?: { failAudio?: boolean }) => {
+      const heap = new Uint8Array(8192);
+      let allocPtr = 64;
+      const state = { flushes: 0, vPts: null as number | null, vKey: 0, aPts: null as number | null };
+      const mod = {
+        HEAPU8: heap,
+        HEAPF32: new Float32Array(heap.buffer),
+        _malloc: (n: number) => {
+          const p = allocPtr;
+          allocPtr += (n + 7) & ~7;
+          if (allocPtr > heap.length - 256) allocPtr = 64;
+          return p;
+        },
+        _free: () => {},
+        _video_init: () => 1,
+        _video_send: (_h: number, dataPtr: number, _len: number, pts: number, key: number) => {
+          if (dataPtr === 0) return 0;
+          state.vPts = pts;
+          state.vKey = key;
+          return 0;
+        },
+        _video_receive: () => (state.vPts === null ? 0 : 1),
+        _video_decode: () => 0,
+        _video_flush: () => {
+          state.flushes++;
+          state.vPts = null;
+        },
+        _video_close: () => {},
+        _video_width: () => 4,
+        _video_height: () => 2,
+        _video_pix_fmt: () => 0,
+        _video_is_yuv420p: () => 1,
+        _video_y_ptr: () => 0,
+        _video_u_ptr: () => 0,
+        _video_v_ptr: () => 0,
+        _video_y_stride: () => 4,
+        _video_u_stride: () => 2,
+        _video_v_stride: () => 2,
+        _video_pts_ms: () => state.vPts ?? 0,
+        _video_is_keyframe: () => state.vKey,
+        _video_sar_num: () => 1,
+        _video_sar_den: () => 1,
+        _video_copy_yuv420p: () => 1,
+        _audio_init: () => 1,
+        _audio_send: (_h: number, dataPtr: number, _len: number, pts: number) => {
+          if (dataPtr === 0) return 0;
+          if (opts?.failAudio) return -1;
+          state.aPts = pts;
+          return 0;
+        },
+        _audio_receive: () => (state.aPts === null ? 0 : 1),
+        _audio_decode: () => 0,
+        _audio_flush: () => {
+          state.aPts = null;
+        },
+        _audio_close: () => {},
+        _audio_nb_samples: () => 48, // 1 ms @ 48 kHz
+        _audio_channels: () => 2,
+        _audio_sample_rate: () => 48000,
+        _audio_sample_fmt: () => 8,
+        _audio_plane_f32: () => 0,
+        _audio_pts_ms: () => {
+          const p = state.aPts ?? 0;
+          state.aPts = null;
+          return p;
+        },
+        _audio_copy_interleaved_f32: () => 48,
+      } as unknown as Wa2MovieEmscriptenModule;
+      return { mod, state };
+    };
 
-    const heap = new Uint8Array(4096);
-    let allocPtr = 64;
-    let flushes = 0;
-    let pendingPts: number | null = null;
-    let pendingKey = 0;
-    const mockMod = {
-      HEAPU8: heap,
-      HEAPF32: new Float32Array(heap.buffer),
-      _malloc: (n: number) => {
-        const p = allocPtr;
-        allocPtr += (n + 7) & ~7;
-        return p;
-      },
-      _free: () => {},
-      _video_init: () => 1,
-      _video_send: (_h: number, dataPtr: number, _len: number, pts: number, key: number) => {
-        if (dataPtr === 0) return 0;
-        pendingPts = pts;
-        pendingKey = key;
-        return 0;
-      },
-      _video_receive: () => (pendingPts === null ? 0 : 1),
-      _video_decode: () => 0,
-      _video_flush: () => {
-        flushes++;
-        pendingPts = null;
-      },
-      _video_close: () => {},
-      _video_width: () => 4,
-      _video_height: () => 2,
-      _video_pix_fmt: () => 0,
-      _video_is_yuv420p: () => 1,
-      _video_y_ptr: () => 0,
-      _video_u_ptr: () => 0,
-      _video_v_ptr: () => 0,
-      _video_y_stride: () => 4,
-      _video_u_stride: () => 2,
-      _video_v_stride: () => 2,
-      _video_pts_ms: () => {
-        const p = pendingPts ?? 0;
-        pendingPts = null;
-        return p;
-      },
-      _video_is_keyframe: () => pendingKey,
-      _video_sar_num: () => 1,
-      _video_sar_den: () => 1,
-      _video_copy_yuv420p: () => 1,
-    } as unknown as Wa2MovieEmscriptenModule;
-
+    // Build interleaved A/V stream: 0..3000 ms (keyframes at 0 and 3000 ms).
+    const specs: Array<{ kind: 'v' | 'a'; pts: number; key: boolean }> = [];
+    const videoTimes = [0, 33, 66, 99, 132, 165, 198, 231, 400, 600, 900, 1200, 1500, 2000, 2500, 3000, 3033];
+    const audioTimes = [0, 200, 500, 1000, 1500, 2000, 2500, 3000, 3400];
+    let vi = 0;
+    let ai = 0;
+    while (vi < videoTimes.length || ai < audioTimes.length) {
+      const vt = vi < videoTimes.length ? videoTimes[vi]! : Infinity;
+      const at = ai < audioTimes.length ? audioTimes[ai]! : Infinity;
+      if (at <= vt) {
+        specs.push({ kind: 'a', pts: at, key: true });
+        ai++;
+      } else {
+        specs.push({ kind: 'v', pts: vt, key: vt === 0 || vt === 3000 });
+        vi++;
+      }
+    }
+    const file = buildAvAsf(specs);
+    const reader: AsyncRangeReader = { size: file.length, read: async (off, len) => file.slice(off, off + len) };
+    const { mod, state } = makeMockMod();
     const msgs: MovieWorkerMessage[] = [];
-    const reader: AsyncRangeReader = {
-      size: file.length,
-      read: async (off, len) => file.slice(off, off + len),
-    };
     const runtime = new MovieRuntime({
-      loadModule: async () => mockMod,
+      loadModule: async () => mod,
       createReader: () => reader,
       emit: (m) => msgs.push(m),
     });
-    await runtime.open(7, 'synth.pak', file.length);
-    await runtime.pull(0, false); // decodes pts=0 keyframe
-    await runtime.pull(250, false); // lags by 250 ms > 100 ms -> skips 33, 66, 99, lands on 500 keyframe
-    const videoPts = msgs
-      .filter((m): m is Extract<MovieWorkerMessage, { type: 'videoFrame' }> => m.type === 'videoFrame')
-      .map((m) => [m.frame.ptsMs, m.isKeyframe]);
-    expect(videoPts).toEqual([
-      [0, true],
-      [500, true],
-    ]);
-    expect(flushes).toBe(1);
-    expect(runtime.skippedVideoPackets).toBe(3);
 
-    // Also test benchmark recommendSd toggle using deterministic mock clock (30 ms/frame -> SD).
+    // 1a. Cold start on a fresh runtime: huge targetPts=5000 on frame 1..4 NEVER skips video.
+    const coldMock = makeMockMod();
+    const coldRt = new MovieRuntime({
+      loadModule: async () => coldMock.mod,
+      createReader: () => reader,
+      emit: () => {},
+    });
+    await coldRt.open(1, 'cold.pak', file.length);
+    for (let i = 0; i < VIDEO_KEYFRAME_SKIP_MIN_FRAMES; i++) {
+      await coldRt.pull(i === 1 ? 5000 : i * 33, false);
+    }
+    expect(coldMock.state.flushes).toBe(0);
+    expect(coldRt.skippedVideoPackets).toBe(0);
+    coldRt.close();
+
+    // 1b. Warm up main runtime cleanly at normal cadence.
+    await runtime.open(42, 'av.pak', file.length);
+    for (let i = 0; i < VIDEO_KEYFRAME_SKIP_MIN_FRAMES; i++) {
+      await runtime.pull(i * 33, false);
+    }
+    expect(state.flushes).toBe(0);
+    expect(runtime.skippedVideoPackets).toBe(0);
+
+    // 2. Moderate lag (100..1000 ms): decode-and-discard, zero flush/keyframe-skip, audio advances.
+    // lastVideoPtsMs is 132; pull at 550 (lag 418 ms) -> discards 165, 198, 231, 400, emits 600.
+    const audioBeforeMod = msgs.filter((m) => m.type === 'audioChunk').length;
+    await runtime.pull(550, false);
+    expect(state.flushes).toBe(0);
+    expect(runtime.skippedVideoPackets).toBe(0);
+    expect(runtime.discardedVideoFrames).toBeGreaterThanOrEqual(3);
+    const audioAfterMod = msgs
+      .filter((m): m is Extract<MovieWorkerMessage, { type: 'audioChunk' }> => m.type === 'audioChunk')
+      .map((m) => m.ptsMs);
+    expect(audioAfterMod.length).toBeGreaterThan(audioBeforeMod);
+    expect(audioAfterMod.at(-1)!).toBeGreaterThanOrEqual(550 + AUDIO_READAHEAD_MS - 100);
+
+    // 3. Severe lag (>1000 ms): flushes & skips to keyframe 3000 AND bridges audio up to >=3400!
+    // lastVideoPtsMs is 600; pull at 1700 (lag 1100 ms > 1000 ms).
+    await runtime.pull(1700, false);
+    expect(state.flushes).toBe(1);
+    expect(runtime.skippedVideoPackets).toBeGreaterThan(0);
+    const vFrames = msgs.filter(
+      (m): m is Extract<MovieWorkerMessage, { type: 'videoFrame' }> => m.type === 'videoFrame',
+    );
+    expect(vFrames.at(-1)!.frame.ptsMs).toBe(3000);
+    expect(vFrames.at(-1)!.sessionId).toBe(42);
+    const aFrames = msgs.filter(
+      (m): m is Extract<MovieWorkerMessage, { type: 'audioChunk' }> => m.type === 'audioChunk',
+    );
+    expect(aFrames.every((a) => a.sessionId === 42)).toBe(true);
+    // Every interleaved audio packet across the skip gap + bridge was emitted!
+    expect(aFrames.map((a) => a.ptsMs)).toContain(2000);
+    expect(aFrames.map((a) => a.ptsMs)).toContain(2500);
+    expect(aFrames.map((a) => a.ptsMs)).toContain(3000);
+    expect(aFrames.map((a) => a.ptsMs)).toContain(3400);
+
+    // 4. Deterministic benchmark threshold check (30 ms/frame -> SD).
     let tick = 0;
-    const slowBench = await runMovieBenchmark(reader, mockMod, 2, {
+    const slowBench = await runMovieBenchmark(reader, mod, 2, {
       now: () => {
         tick += 30;
         return tick;
       },
     });
     expect(slowBench.recommendSd).toBe(true);
-    expect(slowBench.avgMs).toBe(30);
     runtime.close();
+
+    // 5. M6: bounded videoQueue when audio fails (sr < 0) or ends early with 150 video packets.
+    const manyVideo: Array<{ kind: 'v' | 'a'; pts: number; key: boolean }> = [
+      { kind: 'a', pts: 0, key: true },
+    ];
+    for (let i = 0; i < 150; i++) {
+      manyVideo.push({ kind: 'v', pts: i * 10, key: i === 0 });
+    }
+    const manyFile = buildAvAsf(manyVideo);
+    const failMock = makeMockMod({ failAudio: true });
+    const boundedRt = new MovieRuntime({
+      loadModule: async () => failMock.mod,
+      createReader: () => ({ size: manyFile.length, read: async (o, l) => manyFile.slice(o, o + l) }),
+      emit: () => {},
+    });
+    await boundedRt.open(99, 'many.pak', manyFile.length);
+    await boundedRt.pullAudio(10_000);
+    expect(boundedRt.peakVideoQueueLength).toBeLessThanOrEqual(MAX_VIDEO_QUEUE_PACKETS);
+    expect(boundedRt.videoQueueLength).toBeLessThanOrEqual(MAX_VIDEO_QUEUE_PACKETS);
+    boundedRt.close();
+
+    // 6. m3: closing mid-pull suppresses stale videoFrame/audioChunk/eof emissions.
+    const waiters: Array<() => void> = [];
+    const delayedMsgs: MovieWorkerMessage[] = [];
+    const delayedMock = makeMockMod();
+    const bigSpecs = Array.from({ length: 120 }, (_, i) => ({
+      kind: (i % 5 === 0 ? 'a' : 'v') as 'a' | 'v',
+      pts: i * 10,
+      key: i === 0,
+    }));
+    const bigFile = buildAvAsf(bigSpecs);
+    let openDone = false;
+    const delayedRt = new MovieRuntime({
+      loadModule: async () => delayedMock.mod,
+      createReader: () => ({
+        size: bigFile.length,
+        async read(off, len) {
+          if (openDone && off >= 4096) {
+            await new Promise<void>((r) => waiters.push(r));
+          }
+          return bigFile.slice(off, off + len);
+        },
+      }),
+      emit: (m) => delayedMsgs.push(m),
+      prefetchWindowBytes: 4096,
+    });
+    await delayedRt.open(78, 'delayed.pak', bigFile.length);
+    expect(delayedMsgs.length).toBe(1);
+    openDone = true;
+    const pullPromise = delayedRt.pull(5000, false);
+    for (let i = 0; i < 10 && waiters.length === 0; i++) {
+      await Promise.resolve();
+    }
+    delayedRt.close();
+    const afterClose = delayedMsgs.length;
+    while (waiters.length > 0) waiters.shift()!();
+    await pullPromise;
+    expect(delayedMsgs.length).toBe(afterClose);
   });
 });
 

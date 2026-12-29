@@ -299,4 +299,105 @@ describe('ImageDecodeWorkerCore + ImageDecodeClient over main-thread I/O proxy',
     client.dispose();
     ioServer.dispose();
   });
+
+  it('rejects pending jobs, recreates worker on error/messageerror, and enforces per-job timeouts', async () => {
+    interface FakeWorker {
+      endpoint: WorkerIoMessageEndpoint;
+      fireError: (msg: string) => void;
+      fireMessageError: () => void;
+      posted: unknown[];
+      disposed: boolean;
+    }
+    const created: FakeWorker[] = [];
+    const makeFake = (autoReply: boolean): FakeWorker => {
+      const msgListeners = new Set<(ev: MessageEvent<unknown>) => void>();
+      const errListeners = new Set<(ev: Event) => void>();
+      const msgErrListeners = new Set<(ev: Event) => void>();
+      const fake: FakeWorker = {
+        posted: [],
+        disposed: false,
+        fireError(message: string) {
+          const ev = Object.assign(new Event('error'), { message });
+          for (const l of errListeners) l(ev);
+        },
+        fireMessageError() {
+          const ev = new Event('messageerror');
+          for (const l of msgErrListeners) l(ev);
+        },
+        endpoint: {
+          postMessage(msg: unknown) {
+            fake.posted.push(msg);
+            if (autoReply && typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'parseLut') {
+              const id = (msg as { id: number }).id;
+              queueMicrotask(() => {
+                const strip = new Uint8Array(256 * 4);
+                for (const l of msgListeners) {
+                  l({ data: { type: 'lutParsed', id, rgbaStrip: strip } } as MessageEvent<unknown>);
+                }
+              });
+            }
+          },
+          addEventListener(type: string, listener: (ev: MessageEvent<unknown>) => void) {
+            if (type === 'message') msgListeners.add(listener);
+            else if (type === 'error') errListeners.add(listener as unknown as (ev: Event) => void);
+            else if (type === 'messageerror') msgErrListeners.add(listener as unknown as (ev: Event) => void);
+          },
+          removeEventListener(type: string, listener: (ev: MessageEvent<unknown>) => void) {
+            if (type === 'message') msgListeners.delete(listener);
+            else if (type === 'error') errListeners.delete(listener as unknown as (ev: Event) => void);
+            else if (type === 'messageerror') msgErrListeners.delete(listener as unknown as (ev: Event) => void);
+          },
+        },
+      };
+      created.push(fake);
+      return fake;
+    };
+
+    const client = new ImageDecodeClient({
+      jobTimeoutMs: 50,
+      endpointFactory: () => {
+        // Worker 0 hangs then crashes; worker 1 crashes with messageerror; worker 2 replies; worker 3 hangs (timeout).
+        const idx = created.length;
+        const w = makeFake(idx === 2);
+        return {
+          endpoint: w.endpoint,
+          dispose: () => {
+            w.disposed = true;
+          },
+        };
+      },
+    });
+    expect(created).toHaveLength(1);
+
+    // 1. Crash via `error` rejects both pending jobs and recreates worker.
+    const j1 = client.parseLut('a.amp', new Uint8Array(256));
+    const j2 = client.parseLut('b.amp', new Uint8Array(256));
+    created[0]!.fireError('oom');
+    await expect(j1).rejects.toThrow(/crashed: oom/);
+    await expect(j2).rejects.toThrow(/crashed: oom/);
+    expect(created[0]!.disposed).toBe(true);
+    expect(created).toHaveLength(2);
+
+    // 2. Crash via `messageerror` rejects pending job and recreates worker.
+    const j3 = client.parseLut('c.amp', new Uint8Array(256));
+    created[1]!.fireMessageError();
+    await expect(j3).rejects.toThrow(/messageerror/);
+    expect(created[1]!.disposed).toBe(true);
+    expect(created).toHaveLength(3);
+
+    // 3. Subsequent job succeeds on the recreated healthy worker (and resets crash counter).
+    const ok = await client.parseLut('d.amp', new Uint8Array(256));
+    expect(ok.byteLength).toBe(1024);
+
+    // 4. Per-job timeout rejects wedged job and emits `cancel`.
+    created[2]!.fireError('reset');
+    expect(created).toHaveLength(4);
+    const hung = client.parseLut('e.amp', new Uint8Array(256));
+    await expect(hung).rejects.toThrow(/timed out after 50ms/);
+    expect(
+      created[3]!.posted.some((m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'cancel'),
+    ).toBe(true);
+
+    client.dispose();
+  });
 });
