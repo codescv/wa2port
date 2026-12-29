@@ -1,0 +1,3 @@
+// Copy this file to Signing.local.xcconfig (git-ignored) to configure local Xcode signing.
+// DEVELOPMENT_TEAM = ABCDE12345
+// CODE_SIGN_STYLE = Automatic
