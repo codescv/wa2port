@@ -998,13 +998,11 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
       activeRenderer.attach(attachedCanvas);
     }
 
-    const audioWorker =
-      typeof Worker !== 'undefined' ? createRealAudioWorker() : null;
     activeAudio = new WebAudioEngine({
       assets: openedAssets,
       ioServer,
-      ...(audioWorker
-        ? { workerEndpoint: audioWorker.endpoint, onDisposeWorker: audioWorker.dispose }
+      ...(typeof Worker !== 'undefined'
+        ? { createWorkerEndpoint: createRealAudioWorker }
         : { inProcessWorker: true }),
     });
     activeAudio.setVolumes(
