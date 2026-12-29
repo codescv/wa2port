@@ -52,7 +52,9 @@ run(tsc, ['-p', 'packages/engine/tsconfig.json', '--noEmit', 'false', '--outDir'
 fs.writeFileSync(path.join(buildDir, 'package.json'), '{"type":"module"}\n');
 fs.symlinkSync(path.join(repo, 'packages', 'engine', 'node_modules'), path.join(buildDir, 'node_modules'), 'dir');
 
-const hasCore = fs.existsSync(path.join(repo, 'core'));
+const hasCore = fs.existsSync(
+  path.join(repo, 'core', 'src', 'test', 'kotlin', 'com', 'wa2port', 'core', 'parity', 'ParityTraceDumper.kt'),
+);
 if (flag('--kotlin')) {
   if (!hasCore) {
     console.error(
