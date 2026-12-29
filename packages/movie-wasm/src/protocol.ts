@@ -58,6 +58,7 @@ export type MovieWorkerMessage =
     }
   | { type: 'videoFrame'; frame: Yuv420Frame; decodeMs: number; isKeyframe: boolean; sessionId?: number }
   | { type: 'audioChunk'; ptsMs: number; sampleRate: number; channels: number; pcmInterleavedF32: Float32Array; sessionId?: number }
+  | { type: 'audioPulled'; sessionId?: number; produced: number; paused: boolean }
   | { type: 'benchmarkResult'; framesDecoded: number; avgMs: number; p95Ms: number; recommendSd: boolean }
   | { type: 'eof'; sessionId?: number }
   | { type: 'error'; message: string; sessionId?: number }
