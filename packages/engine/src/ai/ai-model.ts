@@ -52,6 +52,11 @@ export function roundToInt(x: number): number {
   return Math.floor(x + 0.5);
 }
 
+/** `SemanticChunk.isEvolved`: the spoken surface differs from the textbook form. */
+export function isEvolved(c: Pick<SemanticChunk, 'spokenEvolution'>): boolean {
+  return c.spokenEvolution !== null;
+}
+
 export interface SemanticChunk {
   readonly id: string;
   readonly span: CharSpan;

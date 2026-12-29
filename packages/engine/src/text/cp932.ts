@@ -1,6 +1,5 @@
 import { inflateSync } from 'fflate';
-import { CP932_NON_CANONICAL_RANGES, CP932_TABLE_DEFLATED_B64 } from './cp932-table.js';
-import { base64Decode } from '../util/base64.js';
+import { CP932_NON_CANONICAL_RANGES, CP932_TABLE_DEFLATED_HEX } from './cp932-table.js';
 
 /**
  * Deterministic CP932 (`windows-31j`) codec that reproduces the JDK charset byte-for-byte,
@@ -27,7 +26,7 @@ let tables: Tables | null = null;
 
 function load(): Tables {
   if (tables) return tables;
-  const raw = inflateSync(base64Decode(CP932_TABLE_DEFLATED_B64));
+  const raw = inflateSync(hexDecode(CP932_TABLE_DEFLATED_HEX));
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const total = raw.byteLength / 2;
   const all = new Uint16Array(total);
@@ -150,4 +149,10 @@ function buildEncoder(t: Tables): Map<number, number> {
   ];
   for (const [c, code] of oneWay) if (!m.has(c)) m.set(c, code);
   return m;
+}
+
+function hexDecode(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length >>> 1);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
 }

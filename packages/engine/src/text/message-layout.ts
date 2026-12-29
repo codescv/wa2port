@@ -99,6 +99,11 @@ export const MessageLayout = {
 /** Policy for script `\n` breaks when wrapping. */
 export type Reflow = 'KEEP_ALL' | 'SENTENCE' | 'JOIN_ALL';
 
+/** `Reflow.entries` in declaration order. */
+export const Reflow = {
+  entries: ['KEEP_ALL', 'SENTENCE', 'JOIN_ALL'] as const satisfies readonly Reflow[],
+};
+
 const PRESETS: ReadonlyArray<readonly [number, string]> = [
   [85, '小'],
   [100, '标准'],

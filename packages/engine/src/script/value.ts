@@ -81,7 +81,9 @@ export function valueToString(v: Value): string {
  * `java.lang.Float.toString(f)` (shortest repr that round-trips to binary32, JDK 19+ algorithm),
  * e.g. `1.0`, `0.2`, `1.0E10`, `NaN`.
  */
-export function formatJavaFloat(f: number): string {
+export function formatJavaFloat(value: number): string {
+  // Kotlin `Float`: callers may pass a double (e.g. settings temperature 0.2) — round first.
+  const f = Math.fround(value);
   if (Number.isNaN(f)) return 'NaN';
   if (f === Infinity) return 'Infinity';
   if (f === -Infinity) return '-Infinity';

@@ -562,7 +562,7 @@ export const ExplainJsonCodec = {
 function evolutionFor(surface: string, textbookForm: string, raw: RawSpokenEvolution | null): SpokenEvolution | null {
   if (raw === null || (isBlank(raw.kind) && isBlank(raw.derivation))) return null;
   if (JapaneseText.normalise(surface) === JapaneseText.normalise(textbookForm)) return null;
-  return { kind: raw.kind, derivation: raw.derivation, formality: raw.formality !== null ? Math.min(Math.max(raw.formality, 0), 1) : null };
+  return { kind: raw.kind, derivation: raw.derivation, formality: raw.formality !== null ? Math.fround(Math.min(Math.max(raw.formality, 0), 1)) : null };
 }
 
 function resolveChunkIds(surfaces: readonly string[], chunks: readonly SemanticChunk[]): string[] {
@@ -847,7 +847,7 @@ function decodeExplanationEl(el: JsonElement): SentenceExplanation {
           reading: c.str('reading'),
           ruby: c.arr('ruby', decodeRubyToken),
           textbookForm: c.str('textbookForm'),
-          spokenEvolution: se ? { kind: se.str('kind'), derivation: se.str('derivation'), formality: se.numOr('formality', null) } : null,
+          spokenEvolution: se ? { kind: se.str('kind'), derivation: se.str('derivation'), formality: fround32OrNull(se.numOr('formality', null)) } : null,
           role: c.str('role'),
           meaning: c.str('meaning'),
           nuance: c.strOr('nuance', null),
@@ -908,4 +908,9 @@ function decodeExplanationEl(el: JsonElement): SentenceExplanation {
 function decodeFollowUp(e: JsonElement): FollowUpMessage {
   const r = Lenient.of(e, '$');
   return { id: r.str('id'), role: r.str('role'), text: r.str('text'), createdAt: Math.trunc(r.num('createdAt')), usage: decodeUsage(r.obj('usage')) };
+}
+
+/** Kotlin `Float?` field decode. */
+function fround32OrNull(v: number | null): number | null {
+  return v === null ? null : Math.fround(v);
 }

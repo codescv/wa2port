@@ -88,6 +88,7 @@ export * from './sync/latest-save-label.js';
 // ---- diagnostics
 export * from './diag/log-redactor.js';
 export * from './diag/diagnostic-log.js';
+export * from './diag/bridge-log-policy.js';
 
 // ---- AI
 export * from './ai/ai-model.js';
@@ -100,6 +101,7 @@ export * from './ai/wa2-explain-prompts.js';
 export * from './ai/explain-json-codec.js';
 export * from './ai/explain-cache.js';
 export * from './ai/ai-endpoints.js';
+export * from './ai/ai-settings-codec.js';
 export * from './ai/service-account-jwt.js';
 export * from './ai/ai-client.js';
 export * from './ai/offline-ai-pack.js';

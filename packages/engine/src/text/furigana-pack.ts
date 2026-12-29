@@ -6,7 +6,7 @@ import { Wa2FontMap } from './wa2-font-map.js';
 import { engineData, onEngineDataInstalled } from '../data/engine-data.js';
 import { JpSentence } from '../ai/sentence-text.js';
 import { OfflineAiPack, PackEntries, type PackRuby } from '../ai/offline-ai-pack.js';
-import { isBlank, utf8Decode, utf8Encode } from '../util/kt.js';
+import { isBlank, kotlinTrim, utf8Decode, utf8Encode } from '../util/kt.js';
 import { inflateSync, zlibSync } from 'fflate';
 
 /**
@@ -40,7 +40,7 @@ export const SjisKanaEncoder = {
 
   /** Codes for [reading] (trimmed), or null when blank or any char lacks a glyph. */
   encode(reading: string): Int32Array | null {
-    const trimmed = reading.trim();
+    const trimmed = kotlinTrim(reading);
     if (trimmed.length === 0) return null;
     const out = new Int32Array(trimmed.length);
     for (let i = 0; i < trimmed.length; i++) {
@@ -98,7 +98,8 @@ class Reader {
 function zlibInflate(src: Uint8Array, rawLen: number): Uint8Array {
   // java.util.zip.Inflater() expects the zlib framing written by Deflater().
   if (src.length < 2) throw new Error('WA2FURI1: inflate got 0 bytes');
-  const out = new Uint8Array(rawLen);
+  // One spare byte detects streams carrying data beyond rawLen (Kotlin's post-inflate probe).
+  const out = new Uint8Array(rawLen + 1);
   const body = src.subarray(2, src.length >= 6 ? src.length - 4 : src.length);
   let got: Uint8Array;
   try {
@@ -106,6 +107,7 @@ function zlibInflate(src: Uint8Array, rawLen: number): Uint8Array {
   } catch (e) {
     throw new Error(`WA2FURI1: inflate failed (${e instanceof Error ? e.message : String(e)})`);
   }
+  if (got.length > rawLen) throw new Error(`WA2FURI1: inflate stream has extra data beyond ${rawLen} bytes`);
   if (got.length !== rawLen) throw new Error(`WA2FURI1: inflate got ${got.length} of ${rawLen} bytes`);
   return got;
 }
