@@ -1,0 +1,17 @@
+{
+  "name": "WA2Port",
+  "short_name": "WA2Port",
+  "start_url": "/wa2port/",
+  "scope": "/wa2port/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

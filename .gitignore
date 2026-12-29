@@ -1,4 +1,5 @@
 /resource/
+/resource/parity/
 /.worktrees/
 /build/
 /**/.gradle/
@@ -22,3 +23,23 @@ __pycache__/
 /ios/Config/Signing.local.xcconfig
 *.xcresult
 *.ipa
+
+# Capacitor v2 monorepo outputs
+node_modules/
+dist/
+*.log
+.env
+.env.local
+*.pem
+playwright-report/
+test-results/
+packages/host-android/www/
+packages/host-android/android/.gradle/
+packages/host-android/android/app/build/
+packages/host-android/android/build/
+packages/host-android/android/local.properties
+packages/host-ios/WebBundle/
+packages/host-ios/build/
+packages/host-ios/output/
+packages/host-ios/DerivedData/
+packages/host-ios/Config/Signing.local.xcconfig

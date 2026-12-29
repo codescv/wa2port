@@ -1,0 +1,36 @@
+{
+  "name": "wa2port-monorepo",
+  "private": true,
+  "version": "2.0.0",
+  "description": "WA2Port v2.0.0 — Cross-platform Capacitor (Android / iOS) + Static Web PWA monorepo.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0",
+    "pnpm": ">=10.26.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r exec tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "pnpm -r --if-present run build",
+    "check:native": "node scripts/check-native-deps.mjs",
+    "verify:select": "node scripts/select-features.mjs",
+    "bump:version": "node scripts/bump-version.mjs",
+    "ios:prepare": "node scripts/prepare-ios.mjs",
+    "build:ipa": "bash scripts/build-ios.sh",
+    "release:ota": "node scripts/release-ota.mjs",
+    "web:build": "pnpm --filter @wa2port/host-web build",
+    "web:deploy": "node scripts/deploy-gh-pages.mjs",
+    "dev:ui": "pnpm --filter @wa2port/ui dev",
+    "dev:web": "pnpm --filter @wa2port/host-web dev",
+    "build:apk": "pnpm --filter @wa2port/host-android build:apk",
+    "build:apk:debug": "pnpm --filter @wa2port/host-android build:apk:debug"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "~22.20.5",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.0"
+  }
+}

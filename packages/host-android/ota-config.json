@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "appId": "com.wa2port.android",
+  "nativeBridgeVersion": 1,
+  "manifestUrl": "https://github.com/codescv/wa2port/releases/download/ota-latest/ota-manifest.json",
+  "allowedBundleHosts": [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"
+  ],
+  "publicKeySpkiBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5AM9gsz5yQJJhCYNXrglKKusZ/6puH+Kz+h02u4Ir6N/9SZWzjWLcDLIbQWaZvimVNYvHmCdS+SjgMfyJBemtw=="
+}
