@@ -11,12 +11,37 @@ export interface Yuv420Frame {
   readonly v: Uint8Array;
 }
 
-/** Main Thread -> Movie Worker commands (async Range / File.slice; no Asyncify). */
+export const WORKER_IO_MAX_INFLIGHT = 4;
+export const WORKER_IO_MAX_READ_BYTES = 8 * 1024 * 1024;
+
+export type WorkerIoErrorCode =
+  | 'NOT_FOUND'
+  | 'OUT_OF_RANGE'
+  | 'LIMIT_EXCEEDED'
+  | 'ABORTED'
+  | 'IO_ERROR';
+
+/** Worker -> Main Thread bounded range read request (no direct Worker fetch). */
+export interface WorkerIoReadRequest {
+  readonly type: 'read';
+  readonly id: number;
+  readonly path: string;
+  readonly offset: number;
+  readonly length: number;
+}
+
+/** Main Thread -> Worker reply (`buffer` transferred via transferList). */
+export type WorkerIoReadReply =
+  | { readonly type: 'readResult'; readonly id: number; readonly buffer: ArrayBuffer }
+  | { readonly type: 'readError'; readonly id: number; readonly code: WorkerIoErrorCode };
+
+/** Main Thread -> Movie Worker commands (main-thread I/O proxy; no Asyncify). */
 export type MovieWorkerCommand =
-  | { type: 'open'; id: number; fileSize: number; rangeUrl: string | null; file?: File }
+  | { type: 'open'; id: number; path: string; fileSize: number }
   | { type: 'pull'; targetPtsMs: number; skipToNextKeyframe: boolean }
-  | { type: 'benchmark'; fileSize: number; rangeUrl: string | null; file?: File; maxFrames: number }
-  | { type: 'close' };
+  | { type: 'benchmark'; path: string; fileSize: number; maxFrames: number }
+  | { type: 'close' }
+  | WorkerIoReadReply;
 
 /** Movie Worker -> Main Thread messages. */
 export type MovieWorkerMessage =
@@ -35,7 +60,8 @@ export type MovieWorkerMessage =
   | { type: 'audioChunk'; ptsMs: number; sampleRate: number; channels: number; pcmInterleavedF32: Float32Array }
   | { type: 'benchmarkResult'; framesDecoded: number; avgMs: number; p95Ms: number; recommendSd: boolean }
   | { type: 'eof' }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  | WorkerIoReadRequest;
 
 /** Main Thread -> Audio Decode Worker commands (streaming Vorbis WASM / TS WAV). */
 export type AudioDecodeWorkerCommand =
@@ -43,19 +69,20 @@ export type AudioDecodeWorkerCommand =
       type: 'openStream';
       streamId: number;
       codec: 'ogg' | 'wav';
+      path: string;
       offset: number;
       length: number;
-      rangeUrl: string | null;
-      file?: File;
       loop: boolean;
     }
   | { type: 'pullChunk'; streamId: number; frames: number }
-  | { type: 'closeStream'; streamId: number };
+  | { type: 'closeStream'; streamId: number }
+  | WorkerIoReadReply;
 
 /** Audio Decode Worker -> Main Thread messages. */
 export type AudioDecodeWorkerMessage =
   | { type: 'streamOpened'; streamId: number; sampleRate: number; channels: number }
   | { type: 'pcmChunk'; streamId: number; pcmInterleavedF32: Float32Array; eof: boolean }
-  | { type: 'streamError'; streamId: number; message: string };
+  | { type: 'streamError'; streamId: number; message: string }
+  | WorkerIoReadRequest;
 
 export const MOVIE_WASM_CONTRACT_VERSION = 1;
