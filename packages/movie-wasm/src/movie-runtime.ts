@@ -23,7 +23,7 @@ export const VIDEO_KEYFRAME_SKIP_MIN_FRAMES = 5;
 /** Maximum frames decoded-and-discarded inside a single `pull()` call. */
 export const MAX_DISCARD_PER_PULL = 6;
 /** Audio read-ahead horizon (ms) kept ahead of target/emitted video PTS. */
-export const AUDIO_READAHEAD_MS = 500;
+export const AUDIO_READAHEAD_MS = 1200;
 /** Hard cap on queued undemuxed-ahead video packets while draining audio. */
 export const MAX_VIDEO_QUEUE_PACKETS = 64;
 /** Soft PTS-span cap (ms) on queued video packets while draining audio. */
@@ -462,18 +462,19 @@ export class MovieRuntime {
           s.lastVideoPtsMs = framePts;
           s.discardedVideoFrames++;
           discarded++;
+          // Top up audio during slow discard bursts so audio never starves in high-motion scenes.
+          await this.drainAudioAhead(s, gen, targetPtsMs + AUDIO_READAHEAD_MS);
+          if (!this.isCurrent(s, gen)) return;
           continue;
         }
 
         const frame = s.video.copyCurrentFrame(framePts);
         const decodeMs = this.now() - t0;
 
-        // Bridge audio up to the emitted video frame PTS (+ readahead) before reporting the
-        // frame so callers that pause video pulls until a future keyframe PTS never starve audio.
-        if (frame.ptsMs > targetPtsMs) {
-          await this.drainAudioAhead(s, gen, frame.ptsMs + AUDIO_READAHEAD_MS);
-          if (!this.isCurrent(s, gen)) return;
-        }
+        // Always top up audio to max(targetPtsMs, frame.ptsMs) + readahead before emitting the
+        // frame so slow video decoding never leaves audio headroom depleted.
+        await this.drainAudioAhead(s, gen, Math.max(targetPtsMs, frame.ptsMs) + AUDIO_READAHEAD_MS);
+        if (!this.isCurrent(s, gen)) return;
 
         this.emitVideoFrame(s, gen, frame, decodeMs);
         break;

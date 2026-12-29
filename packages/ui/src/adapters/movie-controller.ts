@@ -528,8 +528,13 @@ export class MovieController {
         : hasAudio
           ? 0
           : Infinity;
-    // Keep >= 600 ms of audio scheduled even while waiting on a future video keyframe so audio never starves.
-    const needAudio = hasAudio && audioHeadroomSec < 0.6;
+    // Prioritize audio headroom over video so high-motion frames (>33 ms decode) never starve audio.
+    const needAudio = hasAudio && audioHeadroomSec < 1.0 && this.videoQueue.length < 32;
+    if (needAudio && this.stats.framesRendered >= 1) {
+      this.requestAudioPull(Math.max(0, clockMs + 1200));
+      return;
+    }
+
     const tailPts =
       this.videoQueue.length > 0 ? this.videoQueue[this.videoQueue.length - 1]!.ptsMs : this.stats.lastPtsMs;
     const needVideo =
@@ -539,13 +544,6 @@ export class MovieController {
       // Never report startup latency as video lag during the cold initial frames.
       const pullTargetMs = this.stats.framesRendered < 3 ? 0 : clockMs;
       this.requestNextPull(Math.max(0, pullTargetMs));
-      return;
-    }
-
-    // Video buffer is full or parked on a future keyframe: keep pumping audio independently
-    // without allocating unbounded YUV420p frames.
-    if (needAudio && this.videoQueue.length < 16) {
-      this.requestAudioPull(Math.max(0, clockMs + 500));
     }
   }
 

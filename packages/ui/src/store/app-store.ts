@@ -513,7 +513,10 @@ export function createWa2AppStore(
       apkUpdateDialogOpen: false,
 
       navigate(screen) {
-        if (screen !== 'game') {
+        if (screen === 'game') {
+          void runtime.platform.setKeepAwake(true).catch(() => {});
+          void runtime.platform.setImmersive(true).catch(() => {});
+        } else {
           void runtime.platform.setKeepAwake(false).catch(() => {});
           void runtime.platform.setImmersive(false).catch(() => {});
         }
@@ -1099,6 +1102,9 @@ export function createWa2AppStore(
         const s = get();
         const meta = s.saves[slot];
         if (!meta) return false;
+        void runtime.audio.unlock().catch(() => {});
+        void runtime.platform.setKeepAwake(true).catch(() => {});
+        void runtime.platform.setImmersive(true).catch(() => {});
         const prevSnapshot = s.screen === 'game' ? runtime.engine.save(null) : null;
         runtime.engine.load(meta.data);
         set({
