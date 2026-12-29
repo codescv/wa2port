@@ -19,7 +19,7 @@ export type AudioWorkerCommand =
   | { readonly type: 'rewindStream'; readonly streamId: number }
   | WorkerIoReadReply;
 
-/** Superset of `AudioDecodeWorkerMessage` with optional `totalFrames`/`durationSec` on `streamOpened`. */
+/** Superset of `AudioDecodeWorkerMessage` with optional metadata on `streamOpened`. */
 export type AudioWorkerMessage =
   | Exclude<AudioDecodeWorkerMessage, { type: 'streamOpened' }>
   | {
@@ -29,6 +29,8 @@ export type AudioWorkerMessage =
       readonly channels: number;
       readonly totalFrames?: number;
       readonly durationSec?: number;
+      /** Compressed bytes resident in the decode worker (e.g. Ogg bitstream in WASM heap). */
+      readonly compressedBytes?: number;
     }
   | WorkerIoReadRequest
   | WorkerIoCancelRequest;

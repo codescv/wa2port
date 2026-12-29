@@ -473,4 +473,99 @@ describe('GlyphAtlasText', () => {
     expect(plan.fallbackDraws).toHaveLength(0);
     loader.dispose();
   });
+
+  it('does not cache transient texture/LUT errors in missingAssets/missingLuts, resets transition on context restore, and pins during Promise.all', async () => {
+    const mock = createMockWebGl2();
+    const mkTga1x1 = () => {
+      const out = new Uint8Array(18 + 4);
+      out[2] = 2;
+      out[12] = 1;
+      out[14] = 1;
+      out[16] = 32;
+      out[17] = 0x20;
+      out.set([255, 255, 255, 255], 18);
+      return out;
+    };
+    const mkLut256 = () => new Uint8Array(256).map((_, i) => i);
+
+    let flakyTexCalls = 0;
+    let flakyLutCalls = 0;
+    let missingCalls = 0;
+    const listeners = new Map<string, (ev: Event) => void>();
+    const canvas = document.createElement('canvas');
+    canvas.width = 1280;
+    canvas.height = 720;
+    const origAdd = canvas.addEventListener.bind(canvas);
+    canvas.addEventListener = ((type: string, fn: EventListenerOrEventListenerObject) => {
+      if (typeof fn === 'function') listeners.set(type, fn);
+      origAdd(type, fn);
+    }) as typeof canvas.addEventListener;
+
+    // Tiny budget = 4 bytes (only 1 1x1 texture fits unpinned!) to verify pinning during Promise.all.
+    const renderer = new WebGlStageRenderer({
+      budgetBytes: 4,
+      getContext: () => mock.gl,
+      assets: {
+        async read(_dir, name) {
+          if (name === 'absent.tga') {
+            missingCalls++;
+            return null;
+          }
+          if (name === 'flaky.tga') {
+            flakyTexCalls++;
+            if (flakyTexCalls === 1) throw new Error('transient IO error');
+            return mkTga1x1();
+          }
+          if (name === 'flaky.amp') {
+            flakyLutCalls++;
+            if (flakyLutCalls === 1) throw new Error('transient LUT error');
+            return mkLut256();
+          }
+          return mkTga1x1();
+        },
+      },
+    });
+    renderer.attach(canvas);
+
+    // 1) Transient errors are NOT cached; raw === null IS cached.
+    await renderer.setStage(makeStage({ serial: 1, bg: 'flaky.tga', lut: 'flaky.amp', cg: 'absent.tga' }));
+    expect(flakyTexCalls).toBe(1);
+    expect(flakyLutCalls).toBe(1);
+    expect(missingCalls).toBe(1);
+
+    await renderer.setStage(makeStage({ serial: 2, bg: 'flaky.tga', lut: 'flaky.amp', cg: 'absent.tga' }));
+    expect(flakyTexCalls).toBe(2); // retried!
+    expect(flakyLutCalls).toBe(2); // retried!
+    expect(missingCalls).toBe(1); // stayed cached as missing!
+
+    // 2) Concurrent load of bg + sp under 4-byte budget pins both before Promise.all so neither is deleted mid-draw.
+    mock.deletedTextures.length = 0;
+    mock.boundUnit0TexturesOnDraw.length = 0;
+    await renderer.setStage(
+      makeStage({
+        serial: 3,
+        bg: 'a.tga',
+        sprites: [makeSprite({ order: 1, image: 'b.tga' })],
+      }),
+    );
+    expect(mock.boundUnit0TexturesOnDraw).toHaveLength(2);
+    for (const drawnId of mock.boundUnit0TexturesOnDraw) {
+      expect(mock.deletedTextures).not.toContain(drawnId);
+    }
+
+    // 3) Context restore clears running MASK transition & stale mask pin.
+    await renderer.setStage(
+      makeStage({
+        serial: 4,
+        bg: 'a.tga',
+        transition: { kind: 'MASK', durationMs: 500, mask: 'm.tga', reverse: false, flipX: false, flipY: false },
+      }),
+    );
+    expect(renderer.isTransitioning).toBe(true);
+    listeners.get('webglcontextlost')?.({ preventDefault() {} } as Event);
+    listeners.get('webglcontextrestored')?.({} as Event);
+    expect(renderer.isTransitioning).toBe(false);
+
+    renderer.detach();
+  });
 });

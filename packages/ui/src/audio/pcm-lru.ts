@@ -15,12 +15,15 @@ export const STREAM_RING_BUDGET_BYTES = AUDIO_TOTAL_BUDGET_BYTES - PCM_LRU_BUDGE
 /** Per-channel SE ID for overlapping one-shots (`StageState.kt:169`). */
 export const SE_ONESHOT_CHANNEL = 8;
 
-export interface CachedPcmClip {
+export interface CachedPcmClip<TBuffer = unknown> {
   readonly sampleRate: number;
   readonly channels: number;
   readonly lengthFrames: number;
   readonly durationSec: number;
-  readonly pcmInterleavedF32: Float32Array;
+  /** Pre-built decoded `AudioBuffer` cached directly to avoid per-play de-interleaving. */
+  readonly audioBuffer?: TBuffer;
+  /** Optional interleaved PCM fallback when constructed without an `AudioContext`. */
+  readonly pcmInterleavedF32?: Float32Array;
   readonly byteLength: number;
 }
 

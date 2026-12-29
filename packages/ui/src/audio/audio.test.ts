@@ -7,6 +7,7 @@ import {
   AudioDecodeWorkerCore,
   createStubVorbisFactory,
   createWasmVorbisFactory,
+  DecodeWorkerBridge,
   decodeWavPcmSlice,
   loadStreamWorkletModule,
   parseOggVorbisHeaderInfo,
@@ -18,6 +19,7 @@ import {
   SHORT_CLIP_MAX_SEC,
   WavNeedMoreDataError,
   WebAudioEngine,
+  WORKLET_PROCESSOR_SOURCE,
   type AudioContextLike,
   type BufferSourceNodeLike,
   type WasmVorbisModuleLike,
@@ -492,5 +494,342 @@ describe('WebAudioEngine (AudioEngine.kt semantics)', () => {
 
     core.dispose();
     ioServer.dispose();
+  });
+
+  it('resamples streaming audio accurately in Wa2PcmRingProcessor (48k->44.1k, 44.1k->48k, 22.05k->48k)', () => {
+    interface ProcessorInstance {
+      port: { onmessage: ((ev: { data: unknown }) => void) | null; postMessage(m: unknown): void };
+      process(inputs: unknown[], outputs: Float32Array[][]): boolean;
+    }
+    const instantiate = (srcRate: number, dstRate: number, channels = 1) => {
+      const posted: unknown[] = [];
+      let Ctor: (new (opts: unknown) => ProcessorInstance) | null = null;
+      class FakeAudioWorkletProcessor {
+        port = {
+          onmessage: null as ((ev: { data: unknown }) => void) | null,
+          postMessage(m: unknown) {
+            posted.push(m);
+          },
+        };
+      }
+      const registerProcessor = (_name: string, cls: new (opts: unknown) => ProcessorInstance) => {
+        Ctor = cls;
+      };
+      const fn = new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', WORKLET_PROCESSOR_SOURCE);
+      fn(FakeAudioWorkletProcessor, registerProcessor, dstRate);
+      expect(Ctor).not.toBeNull();
+      const proc = new Ctor!({
+        processorOptions: { channels, srcRate, capacityFrames: srcRate * 2, lowWaterFrames: srcRate },
+      });
+      return { proc, posted };
+    };
+
+    const cases: Array<[number, number]> = [
+      [48_000, 44_100],
+      [44_100, 48_000],
+      [22_050, 48_000],
+    ];
+    for (const [srcRate, dstRate] of cases) {
+      const { proc, posted } = instantiate(srcRate, dstRate, 1);
+      const durationSec = 0.25;
+      const freqHz = 440;
+      const srcFrames = Math.round(srcRate * durationSec);
+      const src = new Float32Array(srcFrames);
+      for (let i = 0; i < srcFrames; i++) {
+        src[i] = Math.sin((2 * Math.PI * freqHz * i) / srcRate);
+      }
+      // Push in two separate chunks to verify phase continuity across chunk boundaries.
+      const split = Math.floor(srcFrames / 2);
+      proc.port.onmessage?.({ data: { type: 'push', pcm: src.slice(0, split), eof: false } });
+      const rendered: number[] = [];
+      const block = new Float32Array(128);
+      for (let b = 0; b < 40; b++) {
+        proc.process([], [[block]]);
+        for (let i = 0; i < 128; i++) rendered.push(block[i]!);
+      }
+      proc.port.onmessage?.({ data: { type: 'push', pcm: src.slice(split), eof: true } });
+      let alive = true;
+      let guard = 0;
+      while (alive && guard++ < 500) {
+        alive = proc.process([], [[block]]);
+        for (let i = 0; i < 128; i++) rendered.push(block[i]!);
+      }
+      expect(alive).toBe(false);
+      expect(posted.some((m) => (m as { type?: string }).type === 'ended')).toBe(true);
+
+      // Estimate frequency via positive-going zero crossings inside the steady-state interior.
+      let crossings = 0;
+      const startIdx = Math.floor(dstRate * 0.02);
+      const endIdx = Math.floor(dstRate * 0.22);
+      for (let i = startIdx + 1; i < endIdx; i++) {
+        if (rendered[i - 1]! <= 0 && rendered[i]! > 0) crossings++;
+      }
+      const measuredHz = crossings / ((endIdx - startIdx) / dstRate);
+      expect(Math.abs(measuredHz - freqHz)).toBeLessThan(12);
+    }
+  });
+
+  it('closes rapid intro/loop BGM opens without unhandled rejections and awaits slow loop on promotion', async () => {
+    const unhandled: unknown[] = [];
+    const onWinUnhandled = (ev: PromiseRejectionEvent) => unhandled.push(ev.reason);
+    const onProcUnhandled = (reason: unknown) => unhandled.push(reason);
+    const nodeProc = (globalThis as { process?: { on(e: string, fn: (r: unknown) => void): void; off(e: string, fn: (r: unknown) => void): void } }).process;
+    window.addEventListener('unhandledrejection', onWinUnhandled);
+    nodeProc?.on('unhandledRejection', onProcUnhandled);
+    try {
+      const introOgg = makeFakeOggVorbis(48_000, 2, 100);
+      const loopOgg = makeFakeOggVorbis(48_000, 2, 4000);
+      const listeners = new Map<string, Set<(ev: unknown) => void>>();
+      const sent: Array<Record<string, unknown>> = [];
+      const endpoint: WorkerIoMessageEndpoint = {
+        postMessage(msg) {
+          sent.push(msg as Record<string, unknown>);
+        },
+        addEventListener(t, l) {
+          const set = listeners.get(t) ?? new Set();
+          set.add(l as (ev: unknown) => void);
+          listeners.set(t, set);
+        },
+        removeEventListener(t, l) {
+          listeners.get(t)?.delete(l as (ev: unknown) => void);
+        },
+      };
+      const emit = (type: string, ev: unknown) => {
+        for (const l of listeners.get(type) ?? []) l(ev);
+      };
+      const slices: Record<string, ResourceSlice> = {
+        'BGM:a1': { relPath: 'BGM.PAK', offset: 0, length: introOgg.byteLength, name: 'a1.ogg' },
+        'BGM:b1': { relPath: 'BGM.PAK', offset: 100, length: loopOgg.byteLength, name: 'b1.ogg' },
+        'BGM:a2': { relPath: 'BGM.PAK', offset: 200, length: introOgg.byteLength, name: 'a2.ogg' },
+        'BGM:b2': { relPath: 'BGM.PAK', offset: 300, length: loopOgg.byteLength, name: 'b2.ogg' },
+      };
+      const mockAudio = createMockAudioContext();
+      const engine = new WebAudioEngine({
+        assets: { audio: (g, n) => slices[`${g}:${n}`] ?? null },
+        createAudioContext: () => mockAudio.ctx,
+        createWorkletNode: mockAudio.createWorkletNode,
+        workerEndpoint: endpoint,
+      });
+
+      // Rapidly start BGM 1 (intro+loop), immediately replace with BGM 2 before opens settle.
+      engine.handle({ kind: 'PlayBgm', track: 1, intro: 'a1', loop: 'b1', fadeMs: 0, volume: 255 });
+      engine.handle({ kind: 'StopBgm', fadeMs: 0 });
+      engine.handle({ kind: 'PlayBgm', track: 2, intro: 'a2', loop: 'b2', fadeMs: 0, volume: 255 });
+      await flushMicrotasks(20);
+      expect(unhandled).toHaveLength(0);
+
+      // Open intro (streamId 3) BEFORE loop (streamId 4); ensure pull on loop waits for streamOpened(4).
+      const opens = sent.filter((m) => m.type === 'openStream');
+      const a2Id = opens[2]!.streamId as number;
+      const b2Id = opens[3]!.streamId as number;
+      emit('message', {
+        type: 'message',
+        data: { type: 'streamOpened', streamId: a2Id, sampleRate: 48_000, channels: 2, totalFrames: 100, durationSec: 100 / 48_000, compressedBytes: 512 },
+      });
+      await flushMicrotasks(10);
+      // Respond to intro pull with EOF before loop has finished opening.
+      emit('message', {
+        type: 'message',
+        data: { type: 'pcmChunk', streamId: a2Id, pcmInterleavedF32: new Float32Array(200), eof: true },
+      });
+      await flushMicrotasks(10);
+      // Loop must NOT be pulled yet!
+      expect(sent.some((m) => m.type === 'pullChunk' && m.streamId === b2Id)).toBe(false);
+      // Now loop finishes opening -> pull is dispatched immediately.
+      emit('message', {
+        type: 'message',
+        data: { type: 'streamOpened', streamId: b2Id, sampleRate: 48_000, channels: 2, totalFrames: 4000, durationSec: 4000 / 48_000, compressedBytes: 1024 },
+      });
+      await flushMicrotasks(10);
+      const loopPull = sent.find((m) => m.type === 'pullChunk' && m.streamId === b2Id);
+      expect(loopPull).toBeDefined();
+      expect(engine.getMemoryStats().streamRingBytes).toBeGreaterThanOrEqual(1024);
+
+      // Verify `needData` clamps pull size to `min(STREAM_CHUNK_FRAMES, freeFrames)` so ring never drops frames.
+      emit('message', {
+        type: 'message',
+        data: { type: 'pcmChunk', streamId: b2Id, pcmInterleavedF32: new Float32Array(0), eof: false },
+      });
+      await flushMicrotasks(5);
+      mockAudio.worklets.at(-1)!.node.port.onmessage?.({
+        data: { type: 'needData', freeFrames: 333, bufferedFrames: 100 },
+      } as MessageEvent<unknown>);
+      await flushMicrotasks(5);
+      expect(sent.filter((m) => m.type === 'pullChunk' && m.streamId === b2Id).at(-1)?.frames).toBe(333);
+
+      // Also verify unknown streamId on AudioDecodeWorkerCore replies with streamError instead of hanging.
+      const coreMsgs: unknown[] = [];
+      const coreEp: WorkerIoMessageEndpoint = {
+        postMessage(m) {
+          coreMsgs.push(m);
+        },
+        addEventListener(t, l) {
+          if (t === 'message') this._l = l;
+        },
+        removeEventListener() {},
+        _l: undefined as unknown as (ev: MessageEvent<unknown>) => void,
+      } as WorkerIoMessageEndpoint & { _l: (ev: MessageEvent<unknown>) => void };
+      const core = new AudioDecodeWorkerCore(coreEp);
+      (coreEp as WorkerIoMessageEndpoint & { _l: (ev: MessageEvent<unknown>) => void })._l({
+        data: { type: 'pullChunk', streamId: 999, frames: 64 },
+      } as MessageEvent<unknown>);
+      await flushMicrotasks(5);
+      expect(coreMsgs.some((m) => (m as { type?: string; streamId?: number }).type === 'streamError' && (m as { streamId?: number }).streamId === 999)).toBe(true);
+      core.dispose();
+
+      engine.dispose();
+    } finally {
+      window.removeEventListener('unhandledrejection', onWinUnhandled);
+      nodeProc?.off('unhandledRejection', onProcUnhandled);
+    }
+  });
+
+  it('recovers DecodeWorkerBridge & WebAudioEngine after worker error/messageerror', async () => {
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    const crashingEndpoint: WorkerIoMessageEndpoint = {
+      postMessage() {},
+      addEventListener(t, l) {
+        const set = listeners.get(t) ?? new Set();
+        set.add(l as (ev: unknown) => void);
+        listeners.set(t, set);
+      },
+      removeEventListener(t, l) {
+        listeners.get(t)?.delete(l as (ev: unknown) => void);
+      },
+    };
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const onErr = vi.fn();
+      const bridge = new DecodeWorkerBridge(crashingEndpoint, { onError: onErr });
+      const { promise } = bridge.openStream({ relPath: 'x', offset: 0, length: 10, name: 'x.wav' }, false);
+      for (const l of listeners.get('error') ?? []) l({ type: 'error', message: 'worker boom' });
+      await expect(promise).rejects.toThrow('worker boom');
+      expect(onErr).toHaveBeenCalledTimes(1);
+      bridge.dispose();
+
+      // WebAudioEngine resets worker via createWorkerEndpoint on crash and plays subsequent clip.
+      const wav = makePcm16Wav(48_000, 1, 200);
+      const source = new MemoryResourceSource({ 'SE.PAK': wav });
+      const ioServer = new MainThreadIoProxyServer(source);
+      let spawns = 0;
+      const firstListeners = new Map<string, Set<(ev: unknown) => void>>();
+      const mockAudio = createMockAudioContext();
+      const engine = new WebAudioEngine({
+        assets: { audio: () => ({ relPath: 'SE.PAK', offset: 0, length: wav.byteLength, name: 's.wav' }) },
+        ioServer,
+        createAudioContext: () => mockAudio.ctx,
+        createWorkletNode: mockAudio.createWorkletNode,
+        createWorkerEndpoint: () => {
+          spawns++;
+          if (spawns === 1) {
+            const ep: WorkerIoMessageEndpoint = {
+              postMessage() {},
+              addEventListener(t, l) {
+                const set = firstListeners.get(t) ?? new Set();
+                set.add(l as (ev: unknown) => void);
+                firstListeners.set(t, set);
+              },
+              removeEventListener(t, l) {
+                firstListeners.get(t)?.delete(l as (ev: unknown) => void);
+              },
+            };
+            return { endpoint: ep, dispose() {} };
+          }
+          // Second spawn: healthy in-process worker.
+          const mSet = new Set<(ev: MessageEvent<unknown>) => void>();
+          const wSet = new Set<(ev: MessageEvent<unknown>) => void>();
+          const mainSide: WorkerIoMessageEndpoint = {
+            postMessage(m) { queueMicrotask(() => { for (const l of wSet) l({ type: 'message', data: m } as MessageEvent<unknown>); }); },
+            addEventListener(t, l) { if (t === 'message') mSet.add(l); },
+            removeEventListener(t, l) { if (t === 'message') mSet.delete(l); },
+          };
+          const workerSide: WorkerIoMessageEndpoint = {
+            postMessage(m) { queueMicrotask(() => { for (const l of mSet) l({ type: 'message', data: m } as MessageEvent<unknown>); }); },
+            addEventListener(t, l) { if (t === 'message') wSet.add(l); },
+            removeEventListener(t, l) { if (t === 'message') wSet.delete(l); },
+          };
+          const core = new AudioDecodeWorkerCore(workerSide);
+          return { endpoint: mainSide, dispose: () => core.dispose() };
+        },
+      });
+      await engine.unlock();
+      engine.handle({ kind: 'PlaySe', channel: 1, name: 's', loop: false, volume: 255, fadeMs: 0 });
+      for (const l of firstListeners.get('messageerror') ?? []) l({ type: 'messageerror' });
+      await flushMicrotasks(10);
+      expect(spawns).toBe(2);
+
+      // Next play succeeds on the recreated worker.
+      engine.handle({ kind: 'PlaySe', channel: 1, name: 's', loop: false, volume: 255, fadeMs: 0 });
+      await flushMicrotasks(20);
+      expect(engine.getDebugState().seChannels[1]?.mode).toBe('buffer');
+      engine.dispose();
+      ioServer.dispose();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('caches AudioBuffer directly in LRU and falls back to AudioBufferSource when AudioWorklet fails', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const shortWav = makePcm16Wav(48_000, 1, 200);
+      const longWav = makePcm16Wav(100, 1, 1500); // 15 s
+      const source = new MemoryResourceSource({ 'SE.PAK': new Uint8Array([...shortWav, ...longWav]) });
+      const ioServer = new MainThreadIoProxyServer(source);
+      const mockAudio = createMockAudioContext();
+      let createBufferCalls = 0;
+      const origCreate = mockAudio.ctx.createBuffer.bind(mockAudio.ctx);
+      mockAudio.ctx.createBuffer = (c, l, sr) => {
+        createBufferCalls++;
+        return origCreate(c, l, sr);
+      };
+      // Force AudioWorklet load failure.
+      (mockAudio.ctx as { audioWorklet?: { addModule(u: string): Promise<void> } }).audioWorklet = {
+        async addModule() {
+          throw new Error('worklet unavailable');
+        },
+      };
+
+      const origCreateUrl = URL.createObjectURL;
+      const origRevokeUrl = URL.revokeObjectURL;
+      URL.createObjectURL = () => 'blob:fail';
+      URL.revokeObjectURL = () => {};
+      try {
+        const engine = new WebAudioEngine({
+          assets: {
+            audio: (_g, n) =>
+              n === 'short'
+                ? { relPath: 'SE.PAK', offset: 0, length: shortWav.byteLength, name: 'short.wav' }
+                : { relPath: 'SE.PAK', offset: shortWav.byteLength, length: longWav.byteLength, name: 'long.wav' },
+          },
+          ioServer,
+          createAudioContext: () => mockAudio.ctx,
+          inProcessWorker: true,
+        });
+        await engine.unlock();
+        expect(warnSpy).toHaveBeenCalled();
+
+        // Play short clip twice -> createBuffer called only once (cached AudioBuffer reused).
+        engine.handle({ kind: 'PlaySe', channel: SE_ONESHOT_CHANNEL, name: 'short', loop: false, volume: 255, fadeMs: 0 });
+        await flushMicrotasks(20);
+        expect(createBufferCalls).toBe(1);
+        engine.handle({ kind: 'PlaySe', channel: SE_ONESHOT_CHANNEL, name: 'short', loop: false, volume: 255, fadeMs: 0 });
+        await flushMicrotasks(10);
+        expect(createBufferCalls).toBe(1);
+
+        // Long clip uses AudioBufferSource chunk fallback when worklet failed.
+        const beforeSources = mockAudio.sources.length;
+        engine.handle({ kind: 'PlaySe', channel: 1, name: 'long', loop: false, volume: 255, fadeMs: 0 });
+        await flushMicrotasks(20);
+        expect(mockAudio.sources.length).toBeGreaterThan(beforeSources);
+        engine.dispose();
+      } finally {
+        URL.createObjectURL = origCreateUrl;
+        URL.revokeObjectURL = origRevokeUrl;
+      }
+      ioServer.dispose();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

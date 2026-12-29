@@ -325,8 +325,13 @@ export class WebGlStageRenderer implements StageRenderer {
     this.onContextRestored = () => {
       if (!this.gl) return;
       this.contextLost = false;
+      // Clear active transition & mask pin BEFORE clearing textures so no stale mask is bound.
+      this.finishTransitionInternal();
+      this.clearMaskPin();
       this.textures.clear();
       this.lutTextures.clear();
+      this.inflightLoads.clear();
+      this.inflightLuts.clear();
       this.movie = null;
       this.initGlResources(this.gl);
       if (this.requestedState) {
@@ -458,33 +463,8 @@ export class WebGlStageRenderer implements StageRenderer {
     const sprites = selectSprites(stage.sprites);
     const layers = selectLayers(stage.layers);
 
-    // Load all referenced textures & LUTs concurrently.
-    const [
-      bgRec,
-      spriteRecs,
-      layerRecs,
-      cgRec,
-      maskRec,
-      bgLut,
-      spriteLut,
-      spriteEffectLut,
-    ] = await Promise.all([
-      stage.bg ? this.loadTexture(stage.bgDir, stage.bg) : Promise.resolve(null),
-      Promise.all(sprites.map((sp) => this.loadTexture('char', sp.image))),
-      Promise.all(layers.map((l) => this.loadTexture(l.dir, l.image))),
-      stage.cg ? this.loadTexture('grp', stage.cg) : Promise.resolve(null),
-      stage.transition.kind === 'MASK' && stage.transition.mask
-        ? this.loadTexture('grp', stage.transition.mask)
-        : Promise.resolve(null),
-      stage.lut ? this.loadLut(stage.lut) : Promise.resolve(null),
-      stage.spriteLut ? this.loadLut(stage.spriteLut) : Promise.resolve(null),
-      stage.spriteEffectLut ? this.loadLut(stage.spriteEffectLut) : Promise.resolve(null),
-    ]);
-
-    // Conflate: discard stale compose if a newer setStage arrived or renderer detached.
-    if (token !== this.composeSeq || !this.gl || this.contextLost) return;
-
-    // Pin all keys used in this compose so LRU eviction never drops them mid-draw.
+    // Pin all keys referenced by this compose BEFORE `Promise.all` so concurrent uploads
+    // (or a background memory trim) cannot evict an earlier texture from this same frame.
     const pinnedKeys: string[] = [];
     const pinIf = (dir: string, name: string | null) => {
       if (!name) return;
@@ -496,16 +476,54 @@ export class WebGlStageRenderer implements StageRenderer {
     for (const sp of sprites) pinIf('char', sp.image);
     for (const l of layers) pinIf(l.dir, l.image);
     pinIf('grp', stage.cg);
-    const maskKey =
-      stage.transition.kind === 'MASK' && stage.transition.mask && maskRec
+    const requestedMaskKey =
+      stage.transition.kind === 'MASK' && stage.transition.mask
         ? assetCacheKey('grp', stage.transition.mask)
         : null;
-    if (maskKey) {
-      this.textures.pin(maskKey);
-      pinnedKeys.push(maskKey);
+    if (requestedMaskKey) {
+      this.textures.pin(requestedMaskKey);
+      pinnedKeys.push(requestedMaskKey);
     }
 
     try {
+      // Load all referenced textures & LUTs concurrently while keys are pinned.
+      const [
+        rawBgRec,
+        rawSpriteRecs,
+        rawLayerRecs,
+        rawCgRec,
+        rawMaskRec,
+        bgLut,
+        spriteLut,
+        spriteEffectLut,
+      ] = await Promise.all([
+        stage.bg ? this.loadTexture(stage.bgDir, stage.bg) : Promise.resolve(null),
+        Promise.all(sprites.map((sp) => this.loadTexture('char', sp.image))),
+        Promise.all(layers.map((l) => this.loadTexture(l.dir, l.image))),
+        stage.cg ? this.loadTexture('grp', stage.cg) : Promise.resolve(null),
+        stage.transition.kind === 'MASK' && stage.transition.mask
+          ? this.loadTexture('grp', stage.transition.mask)
+          : Promise.resolve(null),
+        stage.lut ? this.loadLut(stage.lut) : Promise.resolve(null),
+        stage.spriteLut ? this.loadLut(stage.spriteLut) : Promise.resolve(null),
+        stage.spriteEffectLut ? this.loadLut(stage.spriteEffectLut) : Promise.resolve(null),
+      ]);
+
+      // Conflate: discard stale compose if a newer setStage arrived or renderer detached.
+      if (token !== this.composeSeq || !this.gl || this.contextLost) return;
+
+      // Re-verify each record is still resident in the LRU (guards against context-loss clear).
+      const verify = (dir: string, name: string | null, rec: GpuTextureRecord | null): GpuTextureRecord | null => {
+        if (!name || !rec) return null;
+        return this.textures.peek(assetCacheKey(dir, name)) === rec ? rec : null;
+      };
+      const bgRec = verify(stage.bgDir, stage.bg, rawBgRec);
+      const spriteRecs = sprites.map((sp, i) => verify('char', sp.image, rawSpriteRecs[i] ?? null));
+      const layerRecs = layers.map((l, i) => verify(l.dir, l.image, rawLayerRecs[i] ?? null));
+      const cgRec = verify('grp', stage.cg, rawCgRec);
+      const maskRec = requestedMaskKey ? verify('grp', stage.transition.mask, rawMaskRec) : null;
+      const maskKey = maskRec ? requestedMaskKey : null;
+
       const old = this.currentState;
       const tr = stage.transition;
       const animate =
@@ -984,7 +1002,8 @@ export class WebGlStageRenderer implements StageRenderer {
 
     const normalized = normalizeAssetName(name);
     const format: 'tga' | 'bmp' = normalized.toLowerCase().endsWith('.bmp') ? 'bmp' : 'tga';
-    const promise = (async (): Promise<GpuTextureRecord | null> => {
+    let promise: Promise<GpuTextureRecord | null> | undefined;
+    promise = (async (): Promise<GpuTextureRecord | null> => {
       try {
         const raw = await this.assets!.read(dir, normalized);
         if (!raw) {
@@ -998,11 +1017,12 @@ export class WebGlStageRenderer implements StageRenderer {
             : decodeTga(raw, { premultiply: true });
         if (!this.gl || this.contextLost) return null;
         return this.uploadTexture(key, img);
-      } catch {
-        this.missingAssets.add(key);
+      } catch (err) {
+        // Do NOT cache transient I/O/worker/decode errors as permanently missing; allow retry.
+        console.warn(`[WA2Stage] transient error loading texture ${key}:`, err);
         return null;
       } finally {
-        this.inflightLoads.delete(key);
+        if (this.inflightLoads.get(key) === promise) this.inflightLoads.delete(key);
       }
     })();
     this.inflightLoads.set(key, promise);
@@ -1019,7 +1039,8 @@ export class WebGlStageRenderer implements StageRenderer {
     if (inflight) return inflight;
     if (!this.assets) return Promise.resolve(null);
 
-    const promise = (async (): Promise<WebGLTexture | null> => {
+    let promise: Promise<WebGLTexture | null> | undefined;
+    promise = (async (): Promise<WebGLTexture | null> => {
       try {
         const raw = await this.assets!.read('grp', name);
         if (!raw) {
@@ -1031,11 +1052,12 @@ export class WebGlStageRenderer implements StageRenderer {
           : parseAmpLut(name, raw).rgbaStrip;
         if (!this.gl || this.contextLost) return null;
         return this.uploadLutTexture(key, strip);
-      } catch {
-        this.missingLuts.add(key);
+      } catch (err) {
+        // Do NOT cache transient I/O/worker/decode errors as permanently missing; allow retry.
+        console.warn(`[WA2Stage] transient error loading LUT ${key}:`, err);
         return null;
       } finally {
-        this.inflightLuts.delete(key);
+        if (this.inflightLuts.get(key) === promise) this.inflightLuts.delete(key);
       }
     })();
     this.inflightLuts.set(key, promise);

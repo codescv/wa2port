@@ -93,9 +93,11 @@ export interface WebAudioEngineOptions {
     name: string,
     options: { numberOfInputs: number; numberOfOutputs: number; outputChannelCount: number[]; processorOptions: Record<string, unknown> },
   ) => WorkletNodeLike;
-  /** Optional injected worker endpoint. */
+  /** Optional injected single-shot worker endpoint. */
   readonly workerEndpoint?: WorkerIoMessageEndpoint;
   readonly onDisposeWorker?: () => void;
+  /** Optional repeatable worker factory (used on startup and after worker crash/reset). */
+  readonly createWorkerEndpoint?: () => { endpoint: WorkerIoMessageEndpoint; dispose: () => void };
   /** Run decode worker in-process (defaults to `true` when `Worker` is undefined). */
   readonly inProcessWorker?: boolean;
   /** Optional Vorbis factory when running in-process (e.g. `wa2vorbis.wasm` adapter or test stub). */
@@ -111,6 +113,7 @@ interface OpenedStreamInfo {
   readonly channels: number;
   readonly totalFrames: number;
   readonly durationSec: number;
+  readonly compressedBytes: number;
 }
 
 interface PendingChunk {
@@ -130,6 +133,9 @@ function sliceCacheKey(group: string, slice: ResourceSlice): string {
   return `${group.toUpperCase()}:${slice.relPath}:${slice.offset}:${slice.length}`;
 }
 
+const FALLBACK_MAX_SCHEDULED_CHUNKS = 3;
+const MAX_WORKER_RESTARTS = 5;
+
 function createInProcessAudioWorker(vorbisFactory?: VorbisDecoderFactory): {
   endpoint: WorkerIoMessageEndpoint;
   dispose: () => void;
@@ -139,27 +145,27 @@ function createInProcessAudioWorker(vorbisFactory?: VorbisDecoderFactory): {
   const mainSide: WorkerIoMessageEndpoint = {
     postMessage(message: unknown) {
       queueMicrotask(() => {
-        for (const l of workerListeners) l({ data: message } as MessageEvent<unknown>);
+        for (const l of workerListeners) l({ type: 'message', data: message } as MessageEvent<unknown>);
       });
     },
-    addEventListener(_t, l) {
-      mainListeners.add(l);
+    addEventListener(t, l) {
+      if (t === 'message') mainListeners.add(l);
     },
-    removeEventListener(_t, l) {
-      mainListeners.delete(l);
+    removeEventListener(t, l) {
+      if (t === 'message') mainListeners.delete(l);
     },
   };
   const workerSide: WorkerIoMessageEndpoint = {
     postMessage(message: unknown) {
       queueMicrotask(() => {
-        for (const l of mainListeners) l({ data: message } as MessageEvent<unknown>);
+        for (const l of mainListeners) l({ type: 'message', data: message } as MessageEvent<unknown>);
       });
     },
-    addEventListener(_t, l) {
-      workerListeners.add(l);
+    addEventListener(t, l) {
+      if (t === 'message') workerListeners.add(l);
     },
-    removeEventListener(_t, l) {
-      workerListeners.delete(l);
+    removeEventListener(t, l) {
+      if (t === 'message') workerListeners.delete(l);
     },
   };
   const core = new AudioDecodeWorkerCore(
@@ -169,7 +175,18 @@ function createInProcessAudioWorker(vorbisFactory?: VorbisDecoderFactory): {
   return { endpoint: mainSide, dispose: () => core.dispose() };
 }
 
-class DecodeWorkerBridge {
+interface WorkerErrorEventTarget {
+  addEventListener?(type: 'error' | 'messageerror', listener: (ev: unknown) => void): void;
+  removeEventListener?(type: 'error' | 'messageerror', listener: (ev: unknown) => void): void;
+}
+
+function isWorkerErrorEvent(ev: unknown): ev is { type: 'error' | 'messageerror'; message?: unknown } {
+  if (typeof ev !== 'object' || ev === null) return false;
+  const t = (ev as Record<string, unknown>).type;
+  return t === 'error' || t === 'messageerror';
+}
+
+export class DecodeWorkerBridge {
   private nextStreamId = 1;
   private readonly pendingOpen = new Map<
     number,
@@ -180,11 +197,23 @@ class DecodeWorkerBridge {
     Array<{ resolve: (chunk: PendingChunk) => void; reject: (err: Error) => void }>
   >();
   private readonly listener: (ev: MessageEvent<unknown>) => void;
+  private readonly errorListener: (ev: unknown) => void;
+  private readonly onErrorCb: ((err: Error) => void) | null;
+  private readonly onOpenedCb: (() => void) | null;
   private disposed = false;
 
-  constructor(private readonly endpoint: WorkerIoMessageEndpoint) {
+  constructor(
+    private readonly endpoint: WorkerIoMessageEndpoint,
+    options: { readonly onError?: (err: Error) => void; readonly onOpened?: () => void } = {},
+  ) {
+    this.onErrorCb = options.onError ?? null;
+    this.onOpenedCb = options.onOpened ?? null;
     this.listener = (ev: MessageEvent<unknown>) => this.onMessage(ev.data);
+    this.errorListener = (ev: unknown) => this.handleWorkerError(ev);
     this.endpoint.addEventListener('message', this.listener);
+    const errTarget = this.endpoint as unknown as WorkerErrorEventTarget;
+    errTarget.addEventListener?.('error', this.errorListener);
+    errTarget.addEventListener?.('messageerror', this.errorListener);
   }
 
   openStream(slice: ResourceSlice, loop: boolean): { streamId: number; promise: Promise<OpenedStreamInfo> } {
@@ -239,16 +268,37 @@ class DecodeWorkerBridge {
     }
   }
 
+  failAll(err: Error): void {
+    for (const p of this.pendingOpen.values()) p.reject(err);
+    this.pendingOpen.clear();
+    for (const list of this.pendingPull.values()) {
+      for (const p of list) p.reject(err);
+    }
+    this.pendingPull.clear();
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.endpoint.removeEventListener('message', this.listener);
-    for (const p of this.pendingOpen.values()) p.reject(new Error('Audio decode worker disposed'));
-    this.pendingOpen.clear();
-    for (const list of this.pendingPull.values()) {
-      for (const p of list) p.reject(new Error('Audio decode worker disposed'));
-    }
-    this.pendingPull.clear();
+    const errTarget = this.endpoint as unknown as WorkerErrorEventTarget;
+    errTarget.removeEventListener?.('error', this.errorListener);
+    errTarget.removeEventListener?.('messageerror', this.errorListener);
+    this.failAll(new Error('Audio decode worker disposed'));
+  }
+
+  private handleWorkerError(ev: unknown): void {
+    if (this.disposed || !isWorkerErrorEvent(ev)) return;
+    const detail =
+      typeof ev.message === 'string' && ev.message.length > 0
+        ? ev.message
+        : ev.type === 'messageerror'
+          ? 'Audio decode worker message deserialization error'
+          : 'Audio decode worker error';
+    const err = new Error(detail);
+    console.warn('[WA2Audio] decode worker error, resetting:', detail);
+    this.failAll(err);
+    this.onErrorCb?.(err);
   }
 
   private onMessage(raw: unknown): void {
@@ -260,11 +310,13 @@ class DecodeWorkerBridge {
       const p = this.pendingOpen.get(msg.streamId);
       if (p) {
         this.pendingOpen.delete(msg.streamId);
+        this.onOpenedCb?.();
         p.resolve({
           sampleRate: msg.sampleRate,
           channels: msg.channels,
           totalFrames: msg.totalFrames ?? -1,
           durationSec: msg.durationSec ?? -1,
+          compressedBytes: msg.compressedBytes ?? 0,
         });
       }
     } else if (msg.type === 'pcmChunk') {
@@ -296,11 +348,20 @@ interface ActiveTrack {
   readonly gainNode: GainNodeLike | null;
   readonly mode: 'pending' | 'buffer' | 'stream';
   level: number;
+  srcRate: number;
+  channels: number;
   ringBytes: number;
+  activeCompressedBytes: number;
+  queuedCompressedBytes: number;
   activeStreamId: number | null;
   queuedLoopStreamId: number | null;
+  queuedLoopOpenPromise: Promise<OpenedStreamInfo | null> | null;
   workletNode: WorkletNodeLike | null;
   bufferSource: BufferSourceNodeLike | null;
+  usingBufferFallback: boolean;
+  scheduledSources: Set<BufferSourceNodeLike>;
+  nextChunkTime: number;
+  fallbackEof: boolean;
   fadeTimer: ReturnType<typeof setTimeout> | null;
   fadeDone: (() => void) | null;
   pulling: boolean;
@@ -317,16 +378,22 @@ interface ActiveTrack {
  */
 export class WebAudioEngine implements Wa2AudioEngine {
   private readonly assets: AudioAssetResolver;
+  private readonly ioServer: MainThreadIoProxyServer | null;
   private readonly createCtxFn: (() => AudioContextLike) | null;
   private readonly createWorkletFn: WebAudioEngineOptions['createWorkletNode'] | null;
-  private readonly workerEndpoint: WorkerIoMessageEndpoint;
-  private readonly disposeWorkerFn: (() => void) | null;
-  private readonly ioHandle: WorkerIoClientHandle | null;
-  private readonly bridge: DecodeWorkerBridge;
+  private readonly createWorkerEndpointFn: WebAudioEngineOptions['createWorkerEndpoint'] | null;
+  private readonly inProcessWorker: boolean;
+  private readonly vorbisFactory: VorbisDecoderFactory | undefined;
+  private workerEndpoint!: WorkerIoMessageEndpoint;
+  private disposeWorkerFn: (() => void) | null = null;
+  private ioHandle: WorkerIoClientHandle | null = null;
+  private bridge!: DecodeWorkerBridge;
   private readonly pcmLru: PcmLruCache;
+  private workerRestartCount = 0;
 
   private ctx: AudioContextLike | null = null;
   private workletReady = false;
+  private workletWarned = false;
   private workletLoadPromise: Promise<void> | null = null;
   private bgmBus: GainNodeLike | null = null;
   private seBus: GainNodeLike | null = null;
@@ -348,18 +415,34 @@ export class WebAudioEngine implements Wa2AudioEngine {
   private readonly seChannels = new Map<number, ActiveTrack>();
   private readonly oneShots = new Set<ActiveTrack>();
   private streamRingBytes = 0;
+  private totalCompressedBytes = 0;
 
   constructor(options: WebAudioEngineOptions) {
     this.assets = options.assets;
+    this.ioServer = options.ioServer ?? null;
     this.createCtxFn = options.createAudioContext ?? null;
     this.createWorkletFn = options.createWorkletNode ?? null;
+    this.createWorkerEndpointFn = options.createWorkerEndpoint ?? null;
+    this.inProcessWorker = Boolean(options.inProcessWorker);
+    this.vorbisFactory = options.vorbisFactory;
     this.pcmLru = new PcmLruCache(options.pcmLruBudgetBytes ?? PCM_LRU_BUDGET_BYTES);
 
-    if (options.workerEndpoint) {
-      this.workerEndpoint = options.workerEndpoint;
-      this.disposeWorkerFn = options.onDisposeWorker ?? null;
-    } else if (options.inProcessWorker || typeof Worker === 'undefined') {
-      const local = createInProcessAudioWorker(options.vorbisFactory);
+    this.initWorker(options.workerEndpoint, options.onDisposeWorker);
+  }
+
+  private initWorker(
+    initialEndpoint?: WorkerIoMessageEndpoint,
+    initialDispose?: () => void,
+  ): void {
+    if (initialEndpoint) {
+      this.workerEndpoint = initialEndpoint;
+      this.disposeWorkerFn = initialDispose ?? null;
+    } else if (this.createWorkerEndpointFn) {
+      const created = this.createWorkerEndpointFn();
+      this.workerEndpoint = created.endpoint;
+      this.disposeWorkerFn = created.dispose;
+    } else if (this.inProcessWorker || typeof Worker === 'undefined') {
+      const local = createInProcessAudioWorker(this.vorbisFactory);
       this.workerEndpoint = local.endpoint;
       this.disposeWorkerFn = local.dispose;
     } else {
@@ -370,8 +453,39 @@ export class WebAudioEngine implements Wa2AudioEngine {
       this.disposeWorkerFn = () => worker.terminate();
     }
 
-    this.ioHandle = options.ioServer ? options.ioServer.attach(this.workerEndpoint) : null;
-    this.bridge = new DecodeWorkerBridge(this.workerEndpoint);
+    this.ioHandle = this.ioServer ? this.ioServer.attach(this.workerEndpoint) : null;
+    this.bridge = new DecodeWorkerBridge(this.workerEndpoint, {
+      onError: () => this.resetWorkerAfterCrash(),
+      onOpened: () => {
+        this.workerRestartCount = 0;
+      },
+    });
+  }
+
+  private resetWorkerAfterCrash(): void {
+    if (this.disposed) return;
+    // Detach stream IDs from tracks that were bound to the crashed worker without posting to it.
+    for (const track of this.allTracks()) {
+      track.activeStreamId = null;
+      track.queuedLoopStreamId = null;
+      track.queuedLoopOpenPromise = null;
+      this.clearTrackCompressedBytes(track, 'active');
+      this.clearTrackCompressedBytes(track, 'queued');
+    }
+    this.bridge.dispose();
+    this.ioHandle?.detach();
+    this.ioHandle = null;
+    this.disposeWorkerFn?.();
+    this.disposeWorkerFn = null;
+
+    if (this.workerRestartCount >= MAX_WORKER_RESTARTS) {
+      console.warn(
+        `[WA2Audio] decode worker exceeded ${MAX_WORKER_RESTARTS} consecutive restarts; keeping worker offline`,
+      );
+      return;
+    }
+    this.workerRestartCount++;
+    this.initWorker();
   }
 
   get isVoicePlaying(): boolean {
@@ -490,7 +604,7 @@ export class WebAudioEngine implements Wa2AudioEngine {
   getMemoryStats(): { pcmLruBytes: number; streamRingBytes: number; budgetBytes: number } {
     return {
       pcmLruBytes: this.pcmLru.bytes,
-      streamRingBytes: this.streamRingBytes,
+      streamRingBytes: this.streamRingBytes + this.totalCompressedBytes,
       budgetBytes: AUDIO_TOTAL_BUDGET_BYTES,
     };
   }
@@ -578,13 +692,22 @@ export class WebAudioEngine implements Wa2AudioEngine {
   private ensureWorklet(ctx: AudioContextLike): Promise<void> {
     if (this.workletReady) return Promise.resolve();
     if (this.workletLoadPromise) return this.workletLoadPromise;
-    if (!ctx.audioWorklet) return Promise.resolve();
+    if (!ctx.audioWorklet) {
+      if (!this.workletWarned) {
+        this.workletWarned = true;
+        console.warn('[WA2Audio] AudioWorklet unavailable; using AudioBufferSource chunk fallback');
+      }
+      return Promise.resolve();
+    }
     this.workletLoadPromise = loadStreamWorkletModule(ctx)
       .then(() => {
         this.workletReady = true;
       })
-      .catch(() => {
-        // Leave `workletReady = false`; streams degrade gracefully without throwing.
+      .catch((err: unknown) => {
+        console.warn(
+          '[WA2Audio] AudioWorklet failed to load; using AudioBufferSource chunk fallback:',
+          err,
+        );
       });
     return this.workletLoadPromise;
   }
@@ -640,11 +763,20 @@ export class WebAudioEngine implements Wa2AudioEngine {
       gainNode,
       mode: 'pending',
       level: initialLevel,
+      srcRate: 48_000,
+      channels: 2,
       ringBytes: 0,
+      activeCompressedBytes: 0,
+      queuedCompressedBytes: 0,
       activeStreamId: null,
       queuedLoopStreamId: null,
+      queuedLoopOpenPromise: null,
       workletNode: null,
       bufferSource: null,
+      usingBufferFallback: false,
+      scheduledSources: new Set(),
+      nextChunkTime: 0,
+      fallbackEof: false,
       fadeTimer: null,
       fadeDone: null,
       pulling: false,
@@ -811,9 +943,13 @@ export class WebAudioEngine implements Wa2AudioEngine {
     try {
       const info = await opened.promise;
       if (track.dead) {
-        this.bridge.closeStream(opened.streamId);
+        if (track.activeStreamId === opened.streamId) {
+          this.bridge.closeStream(opened.streamId);
+          track.activeStreamId = null;
+        }
         return;
       }
+      this.setTrackCompressedBytes(track, 'active', info.compressedBytes);
       const isShort =
         info.durationSec >= 0 &&
         info.durationSec <= SHORT_CLIP_MAX_SEC &&
@@ -824,15 +960,19 @@ export class WebAudioEngine implements Wa2AudioEngine {
         const clip = await this.drainStreamToClip(opened.streamId, info);
         this.bridge.closeStream(opened.streamId);
         track.activeStreamId = null;
+        this.clearTrackCompressedBytes(track, 'active');
         if (track.dead) return;
         this.pcmLru.set(cacheKey, clip);
         this.playCachedBuffer(track, clip, onEnded);
         return;
       }
 
-      await this.attachWorkletStream(track, info, null, onEnded);
-    } catch {
-      if (!track.dead) onEnded();
+      await this.attachWorkletStream(track, info, onEnded);
+    } catch (err) {
+      if (!track.dead) {
+        console.warn(`[WA2Audio] failed to play clip ${group}/${slice.name}:`, err);
+        onEnded();
+      }
     }
   }
 
@@ -846,30 +986,61 @@ export class WebAudioEngine implements Wa2AudioEngine {
     const primary = this.bridge.openStream(primarySlice, primaryLoops);
     track.activeStreamId = primary.streamId;
 
-    const queued = queuedLoopSlice ? this.bridge.openStream(queuedLoopSlice, true) : null;
-    if (queued) track.queuedLoopStreamId = queued.streamId;
-
-    try {
-      const info = await primary.promise;
-      if (queued) {
-        // Ensure loop stream opens cleanly before intro completes (ignore errors until promotion).
-        queued.promise.catch(() => {
+    // Attach rejection handler immediately on queued loop open so rapid skip/stop
+    // while awaiting `primary.promise` never triggers an unhandled rejection.
+    if (queuedLoopSlice) {
+      const queued = this.bridge.openStream(queuedLoopSlice, true);
+      track.queuedLoopStreamId = queued.streamId;
+      track.queuedLoopOpenPromise = queued.promise.then(
+        (loopInfo) => {
+          if (track.dead || track.queuedLoopStreamId !== queued.streamId) {
+            // Track already closed (or already promoted — in the promoted case activeStreamId matches).
+            if (track.dead) return null;
+            if (track.activeStreamId === queued.streamId) {
+              this.setTrackCompressedBytes(track, 'active', loopInfo.compressedBytes);
+              return loopInfo;
+            }
+            return null;
+          }
+          this.setTrackCompressedBytes(track, 'queued', loopInfo.compressedBytes);
+          return loopInfo;
+        },
+        (err: unknown) => {
+          if (!track.dead) {
+            console.warn(`[WA2Audio] queued loop open failed for ${queuedLoopSlice.name}:`, err);
+          }
           if (track.queuedLoopStreamId === queued.streamId) {
             track.queuedLoopStreamId = null;
           }
-        });
+          this.clearTrackCompressedBytes(track, 'queued');
+          return null;
+        },
+      );
+    }
+
+    try {
+      const info = await primary.promise;
+      if (track.dead) {
+        if (track.activeStreamId === primary.streamId) {
+          this.bridge.closeStream(primary.streamId);
+          track.activeStreamId = null;
+        }
+        return;
       }
-      if (track.dead) return;
-      await this.attachWorkletStream(track, info, track.queuedLoopStreamId, onEnded);
-    } catch {
-      if (!track.dead) onEnded();
+      this.setTrackCompressedBytes(track, 'active', info.compressedBytes);
+      await this.attachWorkletStream(track, info, onEnded);
+    } catch (err) {
+      if (!track.dead) {
+        console.warn(`[WA2Audio] failed to open stream ${primarySlice.name}:`, err);
+        onEnded();
+      }
     }
   }
 
   private async drainStreamToClip(
     streamId: number,
     info: OpenedStreamInfo,
-  ): Promise<CachedPcmClip> {
+  ): Promise<CachedPcmClip<AudioBufferLike>> {
     const chunks: Float32Array[] = [];
     let totalSamples = 0;
     while (true) {
@@ -880,24 +1051,48 @@ export class WebAudioEngine implements Wa2AudioEngine {
       }
       if (res.eof || res.pcm.length === 0) break;
     }
+    const ch = Math.max(1, info.channels);
+    const lengthFrames = Math.floor(totalSamples / ch);
+    const durationSec = info.sampleRate > 0 ? lengthFrames / info.sampleRate : 0;
+    const byteLength = lengthFrames * ch * 4;
+
+    if (this.ctx && lengthFrames > 0) {
+      const audioBuffer = this.ctx.createBuffer(ch, lengthFrames, info.sampleRate);
+      const scratch = new Float32Array(lengthFrames);
+      for (let c = 0; c < ch; c++) {
+        let frameCursor = 0;
+        for (const chunk of chunks) {
+          const chunkFrames = Math.floor(chunk.length / ch);
+          for (let f = 0; f < chunkFrames && frameCursor < lengthFrames; f++) {
+            scratch[frameCursor++] = chunk[f * ch + c]!;
+          }
+        }
+        audioBuffer.copyToChannel(scratch, c);
+      }
+      return { sampleRate: info.sampleRate, channels: ch, lengthFrames, durationSec, audioBuffer, byteLength };
+    }
+
     const merged = new Float32Array(totalSamples);
     let off = 0;
     for (const c of chunks) {
       merged.set(c, off);
       off += c.length;
     }
-    const lengthFrames = info.channels > 0 ? Math.floor(totalSamples / info.channels) : 0;
     return {
       sampleRate: info.sampleRate,
-      channels: info.channels,
+      channels: ch,
       lengthFrames,
-      durationSec: info.sampleRate > 0 ? lengthFrames / info.sampleRate : 0,
+      durationSec,
       pcmInterleavedF32: merged,
-      byteLength: merged.byteLength,
+      byteLength,
     };
   }
 
-  private playCachedBuffer(track: ActiveTrack, clip: CachedPcmClip, onEnded: () => void): void {
+  private playCachedBuffer(
+    track: ActiveTrack,
+    clip: CachedPcmClip<unknown>,
+    onEnded: () => void,
+  ): void {
     if (track.dead) return;
     (track as { mode: ActiveTrack['mode'] }).mode = 'buffer';
     const ctx = this.ctx;
@@ -905,13 +1100,13 @@ export class WebAudioEngine implements Wa2AudioEngine {
       onEnded();
       return;
     }
-    const buf = ctx.createBuffer(clip.channels, clip.lengthFrames, clip.sampleRate);
-    const chData = new Float32Array(clip.lengthFrames);
-    for (let c = 0; c < clip.channels; c++) {
-      for (let f = 0; f < clip.lengthFrames; f++) {
-        chData[f] = clip.pcmInterleavedF32[f * clip.channels + c]!;
+    let buf = clip.audioBuffer as AudioBufferLike | undefined;
+    if (!buf) {
+      if (!clip.pcmInterleavedF32) {
+        onEnded();
+        return;
       }
-      buf.copyToChannel(chData, c);
+      buf = this.interleavedToAudioBuffer(ctx, clip.pcmInterleavedF32, clip.channels, clip.sampleRate);
     }
     const src = ctx.createBufferSource();
     src.buffer = buf;
@@ -924,39 +1119,71 @@ export class WebAudioEngine implements Wa2AudioEngine {
     src.start(0);
   }
 
+  private interleavedToAudioBuffer(
+    ctx: AudioContextLike,
+    pcm: Float32Array,
+    channels: number,
+    sampleRate: number,
+  ): AudioBufferLike {
+    const ch = Math.max(1, channels);
+    const frames = Math.floor(pcm.length / ch);
+    const buf = ctx.createBuffer(ch, frames, sampleRate);
+    const scratch = new Float32Array(frames);
+    for (let c = 0; c < ch; c++) {
+      for (let f = 0; f < frames; f++) {
+        scratch[f] = pcm[f * ch + c]!;
+      }
+      buf.copyToChannel(scratch, c);
+    }
+    return buf;
+  }
+
   private async attachWorkletStream(
     track: ActiveTrack,
     info: OpenedStreamInfo,
-    queuedLoopId: number | null,
     onEnded: () => void,
   ): Promise<void> {
     if (track.dead) return;
     (track as { mode: ActiveTrack['mode'] }).mode = 'stream';
-    track.queuedLoopStreamId = queuedLoopId;
-
+    track.srcRate = info.sampleRate > 0 ? info.sampleRate : 48_000;
     const channels = Math.max(1, info.channels);
-    const desiredFrames = Math.max(STREAM_CHUNK_FRAMES * 2, Math.round(info.sampleRate * DEFAULT_RING_SECONDS));
-    let ringBytes = desiredFrames * channels * 4;
-    this.reserveRingBudget(ringBytes);
-    if (this.streamRingBytes + ringBytes > STREAM_RING_BUDGET_BYTES) {
-      const avail = Math.max(STREAM_CHUNK_FRAMES * channels * 4, STREAM_RING_BUDGET_BYTES - this.streamRingBytes);
-      ringBytes = Math.min(ringBytes, avail);
-    }
-    const capacityFrames = Math.max(1024, Math.floor(ringBytes / (channels * 4)));
-    track.ringBytes = capacityFrames * channels * 4;
-    this.streamRingBytes += track.ringBytes;
+    track.channels = channels;
+
+    const desiredFrames = Math.max(
+      STREAM_CHUNK_FRAMES * 2,
+      Math.round(track.srcRate * DEFAULT_RING_SECONDS),
+    );
+    const desiredBytes = desiredFrames * channels * 4;
+    this.reserveRingBudget(desiredBytes);
+    const availBytes = Math.max(
+      0,
+      STREAM_RING_BUDGET_BYTES - (this.streamRingBytes + this.totalCompressedBytes),
+    );
+    const minRingBytes = 512 * channels * 4;
+    const canFitWorkletRing = availBytes >= minRingBytes;
+    let capacityFrames = canFitWorkletRing
+      ? Math.max(512, Math.floor(Math.min(desiredBytes, availBytes) / (channels * 4)))
+      : 0;
 
     const ctx = this.ctx;
     if (ctx && track.gainNode) {
       await this.ensureWorklet(ctx);
       if (track.dead) return;
-      if (this.createWorkletFn || (this.workletReady && typeof AudioWorkletNode !== 'undefined')) {
+      const canUseWorklet =
+        canFitWorkletRing &&
+        (Boolean(this.createWorkletFn) ||
+          (this.workletReady && typeof AudioWorkletNode !== 'undefined'));
+
+      if (canUseWorklet) {
+        track.ringBytes = capacityFrames * channels * 4;
+        this.streamRingBytes += track.ringBytes;
         const opts = {
           numberOfInputs: 0,
           numberOfOutputs: 1,
           outputChannelCount: [channels],
           processorOptions: {
             channels,
+            srcRate: track.srcRate,
             capacityFrames,
             lowWaterFrames: Math.floor(capacityFrames * 0.5),
             paused: this.paused,
@@ -964,84 +1191,216 @@ export class WebAudioEngine implements Wa2AudioEngine {
         };
         const node: WorkletNodeLike = this.createWorkletFn
           ? this.createWorkletFn(ctx, WORKLET_PROCESSOR_NAME, opts)
-          : (new AudioWorkletNode(ctx as unknown as BaseAudioContext, WORKLET_PROCESSOR_NAME, opts) as unknown as WorkletNodeLike);
+          : (new AudioWorkletNode(
+              ctx as unknown as BaseAudioContext,
+              WORKLET_PROCESSOR_NAME,
+              opts,
+            ) as unknown as WorkletNodeLike);
         node.connect(track.gainNode);
         node.port.onmessage = (ev: MessageEvent<unknown>) => {
           if (track.dead) return;
-          const m = ev.data as { type?: string };
+          const m = ev.data as { type?: string; freeFrames?: number };
           if (m?.type === 'needData') {
-            void this.pumpStream(track, onEnded);
+            const free =
+              typeof m.freeFrames === 'number' && Number.isFinite(m.freeFrames)
+                ? Math.floor(m.freeFrames)
+                : STREAM_CHUNK_FRAMES;
+            if (free <= 0) return;
+            void this.pumpStream(track, onEnded, Math.min(STREAM_CHUNK_FRAMES, free));
           } else if (m?.type === 'ended') {
             onEnded();
           }
         };
         track.workletNode = node;
+      } else {
+        // Fallback: schedule AudioBufferSource chunks (AudioContext resamples natively).
+        track.usingBufferFallback = true;
+        track.nextChunkTime = ctx.currentTime;
+        const fallbackBytes = Math.min(
+          FALLBACK_MAX_SCHEDULED_CHUNKS * STREAM_CHUNK_FRAMES * channels * 4,
+          Math.max(STREAM_CHUNK_FRAMES * channels * 4, availBytes),
+        );
+        track.ringBytes = fallbackBytes;
+        this.streamRingBytes += fallbackBytes;
+        capacityFrames = STREAM_CHUNK_FRAMES;
       }
     }
 
-    // Prime the ring buffer with the initial chunk(s) immediately.
-    void this.pumpStream(track, onEnded);
+    // Prime the stream sink with the initial chunk (bounded by ring capacity).
+    void this.pumpStream(
+      track,
+      onEnded,
+      Math.min(STREAM_CHUNK_FRAMES, Math.max(1, capacityFrames || STREAM_CHUNK_FRAMES)),
+    );
   }
 
-  private async pumpStream(track: ActiveTrack, onEnded: () => void): Promise<void> {
+  private scheduleFallbackChunk(
+    track: ActiveTrack,
+    pcm: Float32Array,
+    eof: boolean,
+    onEnded: () => void,
+  ): void {
+    const ctx = this.ctx;
+    if (!ctx || !track.gainNode || track.dead) return;
+    const frames = track.channels > 0 ? Math.floor(pcm.length / track.channels) : 0;
+    if (frames > 0) {
+      const buf = this.interleavedToAudioBuffer(ctx, pcm, track.channels, track.srcRate);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = false;
+      src.connect(track.gainNode);
+      const startAt = Math.max(ctx.currentTime, track.nextChunkTime);
+      track.nextChunkTime = startAt + frames / track.srcRate;
+      track.scheduledSources.add(src);
+      src.onended = () => {
+        track.scheduledSources.delete(src);
+        try {
+          src.disconnect();
+        } catch {
+          // Ignore.
+        }
+        if (track.dead) return;
+        if (track.fallbackEof && track.scheduledSources.size === 0) {
+          onEnded();
+        } else if (!track.fallbackEof && track.scheduledSources.size < FALLBACK_MAX_SCHEDULED_CHUNKS) {
+          void this.pumpStream(track, onEnded, STREAM_CHUNK_FRAMES);
+        }
+      };
+      src.start(startAt);
+    }
+    if (eof) {
+      track.fallbackEof = true;
+      if (track.scheduledSources.size === 0 && !track.dead) {
+        onEnded();
+      }
+    }
+  }
+
+  private deliverStreamChunk(
+    track: ActiveTrack,
+    pcm: Float32Array,
+    eof: boolean,
+    onEnded: () => void,
+  ): void {
+    if (track.workletNode) {
+      track.workletNode.port.postMessage({ type: 'push', pcm, eof }, [pcm.buffer]);
+    } else if (track.usingBufferFallback) {
+      this.scheduleFallbackChunk(track, pcm, eof, onEnded);
+    } else if (eof) {
+      onEnded();
+    }
+  }
+
+  private async pumpStream(
+    track: ActiveTrack,
+    onEnded: () => void,
+    requestedFrames = STREAM_CHUNK_FRAMES,
+  ): Promise<void> {
     if (track.dead || track.pulling || track.activeStreamId === null) return;
+    const pullFrames = Math.max(1, Math.min(STREAM_CHUNK_FRAMES, Math.floor(requestedFrames)));
     track.pulling = true;
     try {
       const sid = track.activeStreamId;
-      const chunk = await this.bridge.pullChunk(sid, STREAM_CHUNK_FRAMES);
+      const chunk = await this.bridge.pullChunk(sid, pullFrames);
       if (track.dead || track.activeStreamId !== sid) return;
 
       if (chunk.eof && track.queuedLoopStreamId !== null) {
         // Exact sample-boundary intro -> loop transition: push remaining intro samples with eof=false,
-        // promote the already-opened loop stream, and immediately pull the next loop chunk.
-        if (chunk.pcm.length > 0 && track.workletNode) {
-          const buf = chunk.pcm.buffer;
-          track.workletNode.port.postMessage({ type: 'push', pcm: chunk.pcm, eof: false }, [buf]);
+        // wait for the queued loop open to finish before pulling, then promote seamlessly.
+        const introFrames = track.channels > 0 ? Math.floor(chunk.pcm.length / track.channels) : 0;
+        if (chunk.pcm.length > 0) {
+          this.deliverStreamChunk(track, chunk.pcm, false, onEnded);
         }
         this.bridge.closeStream(sid);
+        this.clearTrackCompressedBytes(track, 'active');
+
         const loopSid = track.queuedLoopStreamId;
+        const loopOpenPromise = track.queuedLoopOpenPromise;
         track.activeStreamId = loopSid;
         track.queuedLoopStreamId = null;
+        track.queuedLoopOpenPromise = null;
+        // Transfer queued compressed bytes accounting to active slot.
+        if (track.queuedCompressedBytes > 0) {
+          track.activeCompressedBytes = track.queuedCompressedBytes;
+          track.queuedCompressedBytes = 0;
+        }
         track.loopPromotions++;
 
-        const next = await this.bridge.pullChunk(loopSid, STREAM_CHUNK_FRAMES);
-        if (track.dead || track.activeStreamId !== loopSid) return;
-        if (track.workletNode) {
-          track.workletNode.port.postMessage(
-            { type: 'push', pcm: next.pcm, eof: next.eof },
-            [next.pcm.buffer],
-          );
+        if (loopOpenPromise) {
+          const loopInfo = await loopOpenPromise;
+          if (track.dead || track.activeStreamId !== loopSid) return;
+          if (!loopInfo) {
+            console.warn(`[WA2Audio] intro->loop promotion aborted for ${track.key}: loop failed to open`);
+            this.deliverStreamChunk(track, new Float32Array(0), true, onEnded);
+            return;
+          }
+          if (loopInfo.sampleRate > 0 && loopInfo.sampleRate !== track.srcRate) {
+            track.srcRate = loopInfo.sampleRate;
+            track.workletNode?.port.postMessage({ type: 'setRate', srcRate: loopInfo.sampleRate });
+          }
+        }
+
+        const remainingFrames = track.workletNode ? Math.max(0, pullFrames - introFrames) : STREAM_CHUNK_FRAMES;
+        if (remainingFrames > 0) {
+          const next = await this.bridge.pullChunk(loopSid, remainingFrames);
+          if (track.dead || track.activeStreamId !== loopSid) return;
+          this.deliverStreamChunk(track, next.pcm, next.eof, onEnded);
         }
         return;
       }
 
-      if (track.workletNode) {
-        track.workletNode.port.postMessage(
-          { type: 'push', pcm: chunk.pcm, eof: chunk.eof },
-          [chunk.pcm.buffer],
-        );
-      } else if (chunk.eof) {
+      this.deliverStreamChunk(track, chunk.pcm, chunk.eof, onEnded);
+    } catch (err) {
+      if (!track.dead) {
+        console.warn(`[WA2Audio] stream pump error for ${track.key}:`, err);
         onEnded();
       }
-    } catch {
-      if (!track.dead) onEnded();
     } finally {
       track.pulling = false;
+      if (
+        track.usingBufferFallback &&
+        !track.dead &&
+        !track.fallbackEof &&
+        track.activeStreamId !== null &&
+        track.scheduledSources.size < FALLBACK_MAX_SCHEDULED_CHUNKS
+      ) {
+        queueMicrotask(() => {
+          void this.pumpStream(track, onEnded, STREAM_CHUNK_FRAMES);
+        });
+      }
     }
   }
 
+  private setTrackCompressedBytes(track: ActiveTrack, slot: 'active' | 'queued', bytes: number): void {
+    const next = Math.max(0, Math.floor(bytes));
+    const prev = slot === 'active' ? track.activeCompressedBytes : track.queuedCompressedBytes;
+    if (prev === next) return;
+    this.totalCompressedBytes = Math.max(0, this.totalCompressedBytes - prev + next);
+    if (slot === 'active') track.activeCompressedBytes = next;
+    else track.queuedCompressedBytes = next;
+  }
+
+  private clearTrackCompressedBytes(track: ActiveTrack, slot: 'active' | 'queued'): void {
+    this.setTrackCompressedBytes(track, slot, 0);
+  }
+
   private reserveRingBudget(neededBytes: number): void {
-    if (this.streamRingBytes + neededBytes <= STREAM_RING_BUDGET_BYTES) return;
+    if (this.streamRingBytes + this.totalCompressedBytes + neededBytes <= STREAM_RING_BUDGET_BYTES) {
+      return;
+    }
     for (const old of Array.from(this.fadingOut)) {
       this.fadingOut.delete(old);
       this.releaseTrack(old);
-      if (this.streamRingBytes + neededBytes <= STREAM_RING_BUDGET_BYTES) return;
+      if (this.streamRingBytes + this.totalCompressedBytes + neededBytes <= STREAM_RING_BUDGET_BYTES) {
+        return;
+      }
     }
   }
 
   private releaseTrack(track: ActiveTrack): void {
     if (track.dead) return;
     track.dead = true;
+    track.queuedLoopOpenPromise = null;
     if (track.fadeTimer !== null) {
       clearTimeout(track.fadeTimer);
       track.fadeTimer = null;
@@ -1055,6 +1414,8 @@ export class WebAudioEngine implements Wa2AudioEngine {
       this.bridge.closeStream(track.queuedLoopStreamId);
       track.queuedLoopStreamId = null;
     }
+    this.clearTrackCompressedBytes(track, 'active');
+    this.clearTrackCompressedBytes(track, 'queued');
     if (track.workletNode) {
       try {
         track.workletNode.port.postMessage({ type: 'stop' });
@@ -1063,6 +1424,18 @@ export class WebAudioEngine implements Wa2AudioEngine {
         // Ignore.
       }
       track.workletNode = null;
+    }
+    if (track.scheduledSources.size > 0) {
+      for (const src of track.scheduledSources) {
+        try {
+          src.onended = null;
+          src.stop(0);
+          src.disconnect();
+        } catch {
+          // Ignore.
+        }
+      }
+      track.scheduledSources.clear();
     }
     if (track.bufferSource) {
       try {
