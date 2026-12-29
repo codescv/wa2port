@@ -127,8 +127,11 @@ final class Wa2AssetRangeHandler {
             return ByteRange.full(fileSize);
         }
         String rest = trimmed.substring("bytes=".length());
-        int comma = rest.indexOf(',');
-        String spec = (comma >= 0 ? rest.substring(0, comma) : rest).trim();
+        // RFC 9110 §14.1.2: multi-range requests fall back cleanly to 200 full representation.
+        if (rest.indexOf(',') >= 0) {
+            return ByteRange.full(fileSize);
+        }
+        String spec = rest.trim();
         int dash = spec.indexOf('-');
         if (dash < 0) return ByteRange.full(fileSize);
 
@@ -141,7 +144,7 @@ final class Wa2AssetRangeHandler {
             try {
                 suffix = Long.parseLong(endText);
             } catch (NumberFormatException e) {
-                return ByteRange.unsatisfiable();
+                return ByteRange.full(fileSize);
             }
             if (suffix <= 0L || fileSize <= 0L) return ByteRange.unsatisfiable();
             long start = Math.max(0L, fileSize - suffix);
@@ -155,7 +158,6 @@ final class Wa2AssetRangeHandler {
             return ByteRange.full(fileSize);
         }
         if (start < 0L) return ByteRange.full(fileSize);
-        if (fileSize <= 0L || start >= fileSize) return ByteRange.unsatisfiable();
 
         long end = fileSize - 1L;
         if (!endText.isEmpty()) {
@@ -165,8 +167,12 @@ final class Wa2AssetRangeHandler {
             } catch (NumberFormatException e) {
                 return ByteRange.full(fileSize);
             }
-            if (requested < start) return ByteRange.unsatisfiable();
+            // RFC 9110 §14.1.1: last-pos < first-pos is syntactically invalid -> ignore Range (200 full).
+            if (requested < start) return ByteRange.full(fileSize);
+            if (fileSize <= 0L || start >= fileSize) return ByteRange.unsatisfiable();
             end = Math.min(requested, fileSize - 1L);
+        } else {
+            if (fileSize <= 0L || start >= fileSize) return ByteRange.unsatisfiable();
         }
         return ByteRange.partial(start, end);
     }

@@ -214,6 +214,9 @@ public struct CapacitorWebAssetResolver: Sendable {
         return candidate
       }
     }
+    // Never fall back to scanning flat bundle roots (Info.plist, embedded.mobileprovision, etc.)
+    // when a `www` root directory is present.
+    guard roots.isEmpty else { return nil }
     let name = (relativePath as NSString).lastPathComponent
     for base in flatFallbackBundles {
       for candidate in [

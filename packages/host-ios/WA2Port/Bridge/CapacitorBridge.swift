@@ -342,8 +342,17 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
   func userContentController(
     _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
   ) {
+    let msgBox = UncheckedBox(message)
     let body = UncheckedBox(message.body)
     MainActor.assumeIsolated {
+      let frameInfo = msgBox.value.frameInfo
+      let origin = frameInfo.securityOrigin
+      guard frameInfo.isMainFrame,
+        origin.`protocol`.lowercased() == CapacitorServer.scheme,
+        origin.host.lowercased() == CapacitorServer.host
+      else {
+        return
+      }
       guard let bridge else { return }
       if let call = CapacitorCallMessage(body: body.value) {
         bridge.dispatch(call)

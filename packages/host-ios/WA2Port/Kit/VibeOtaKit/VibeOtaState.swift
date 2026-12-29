@@ -12,6 +12,7 @@ struct VibeOtaState: Codable, Equatable {
   var previousVersion: String?
   var unconfirmedVersion: String?
   var unconfirmedBootAttempts: Int = 0
+  var lastPassiveSyncAtMs: Int64?
   var failedVersions: [String] = []
 
   static func load(from url: URL) -> VibeOtaState {
@@ -27,6 +28,9 @@ struct VibeOtaState: Codable, Equatable {
     state.previousVersion = validOrNull(decoded.previousVersion)
     state.unconfirmedVersion = validOrNull(decoded.unconfirmedVersion)
     state.unconfirmedBootAttempts = max(0, min(10, decoded.unconfirmedBootAttempts))
+    if let lastSync = decoded.lastPassiveSyncAtMs, lastSync > 0 {
+      state.lastPassiveSyncAtMs = lastSync
+    }
     var seen: Set<String> = []
     for v in decoded.failedVersions where VibeOtaSemver.isValid(v) {
       if seen.insert(v).inserted { state.failedVersions.append(v) }

@@ -12,6 +12,7 @@ import java.util.UUID;
  */
 public final class VibeOtaManager {
     public static final int MAX_UNCONFIRMED_BOOT_ATTEMPTS = 2;
+    public static final long PASSIVE_SYNC_THROTTLE_MS = 6L * 60L * 60L * 1000L;
     private static final String STATE_FILE_NAME = "ota-state.json";
     private static final String BUNDLES_DIR_NAME = "bundles";
     private static final String STAGING_DIR_NAME = "staging";
@@ -135,6 +136,7 @@ public final class VibeOtaManager {
     private volatile boolean syncInFlight = false;
     private VibeOtaState state;
     private boolean launchPrepared = false;
+    private boolean passiveSyncClaimedThisLaunch = false;
     private File runningOtaDir = null;
     private String runningVersion;
     private String lastRolledBackFrom = null;
@@ -367,6 +369,29 @@ public final class VibeOtaManager {
     public Status getStatus() {
         synchronized (stateLock) {
             return buildStatusLocked();
+        }
+    }
+
+    /**
+     * Claims the one-per-launch throttled passive OTA sync window ({@code >= throttleMs} since
+     * {@code state.lastPassiveSyncAtMs}) and persists the timestamp atomically.
+     */
+    public boolean tryClaimPassiveSyncWindow(long nowMs, long throttleMs) {
+        synchronized (stateLock) {
+            if (passiveSyncClaimedThisLaunch) {
+                return false;
+            }
+            long effectiveThrottle = Math.max(0L, throttleMs);
+            if (state.lastPassiveSyncAtMs > 0L
+                && nowMs >= state.lastPassiveSyncAtMs
+                && (nowMs - state.lastPassiveSyncAtMs) < effectiveThrottle) {
+                passiveSyncClaimedThisLaunch = true;
+                return false;
+            }
+            passiveSyncClaimedThisLaunch = true;
+            state.lastPassiveSyncAtMs = nowMs;
+            persistQuietly();
+            return true;
         }
     }
 

@@ -35,6 +35,27 @@ final class Wa2PortOtaRuntime {
         return SYNC_EXECUTOR;
     }
 
+    /**
+     * Triggers at most one passive background OTA sync per app launch, throttled to
+     * {@code >= 6 hours} via persisted {@code ota-state.json}.
+     */
+    static boolean triggerPassiveSyncOnce(Context context) {
+        Context appCtx = context.getApplicationContext();
+        VibeOtaManager mgr = getManager(appCtx);
+        if (!mgr.tryClaimPassiveSyncWindow(
+            System.currentTimeMillis(),
+            VibeOtaManager.PASSIVE_SYNC_THROTTLE_MS
+        )) {
+            return false;
+        }
+        SYNC_EXECUTOR.execute(() -> {
+            try {
+                mgr.sync();
+            } catch (Throwable ignored) {}
+        });
+        return true;
+    }
+
     static VibeOtaManager.LaunchDecision prepareLaunchOnce(Context context) {
         synchronized (LOCK) {
             VibeOtaManager mgr = getManager(context);

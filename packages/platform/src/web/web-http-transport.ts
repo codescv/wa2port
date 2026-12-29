@@ -53,6 +53,20 @@ export function createWebHttpTransport(
             signal: controller.signal,
           });
 
+          if (resp.type === 'opaqueredirect') {
+            if (!policy.followRedirects) {
+              return {
+                status: 302,
+                headers: {},
+                bodyBytes: new Uint8Array(0),
+                bodyText: '',
+              };
+            }
+            throw new Error(
+              'Opaque redirect cannot be validated in browser fetch; use a direct HTTPS URL without redirects',
+            );
+          }
+
           if (isRedirectStatus(resp.status)) {
             if (!policy.followRedirects) {
               return await buildResponse(resp, policy.maxResponseBytes, dec);

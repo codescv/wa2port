@@ -134,6 +134,7 @@ final class Wa2FilesystemOps {
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(payload);
                 fos.flush();
+                fos.getFD().sync();
             }
             Wa2FileAccessGuard.moveReplaceExisting(tmp, target);
             moved = true;
@@ -161,6 +162,7 @@ final class Wa2FilesystemOps {
         try (FileOutputStream fos = new FileOutputStream(target, true)) {
             fos.write(payload);
             fos.flush();
+            fos.getFD().sync();
         }
     }
 
@@ -286,13 +288,22 @@ final class Wa2FilesystemOps {
         @Nullable AtomicReference<HttpURLConnection> activeConnection,
         @Nullable ProgressCallback progressCallback
     ) throws IOException {
-        if (!Wa2FileAccessGuard.isAllowedHttpDownloadUrl(rawUrl)) {
-            throw new FilesystemException("Only http and https URLs are allowed", "INVALID_URL");
+        URL current;
+        try {
+            Wa2HttpPolicy.validateHeaders(headers);
+            current = Wa2HttpPolicy.validateUrl(rawUrl);
+        } catch (IllegalArgumentException | SecurityException e) {
+            throw new FilesystemException(e.getMessage(), "INVALID_URL");
         }
+        boolean hasCreds = Wa2HttpPolicy.hasCredentialHeaders(headers);
         File target = requirePath(path, directory, false, true);
         ensureParent(target, recursive);
 
-        URL current = new URL(rawUrl.trim());
+        File parent = target.getParentFile();
+        File partFile = new File(
+            parent,
+            ".wa2port-dl-" + UUID.randomUUID().toString().replace("-", "") + ".part"
+        );
         HttpURLConnection conn = null;
         boolean completed = false;
         try {
@@ -319,24 +330,23 @@ final class Wa2FilesystemOps {
                 }
 
                 int status = conn.getResponseCode();
-                if (status == HttpURLConnection.HTTP_MOVED_PERM
-                    || status == HttpURLConnection.HTTP_MOVED_TEMP
-                    || status == HttpURLConnection.HTTP_SEE_OTHER
-                    || status == 307
-                    || status == 308) {
+                if (Wa2HttpPolicy.isRedirectStatus(status)) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (hasCreds) {
+                        throw new FilesystemException(
+                            "Refusing redirect when credential headers are present",
+                            "REDIRECT_FORBIDDEN"
+                        );
+                    }
                     if (redirect >= MAX_REDIRECTS) {
                         throw new FilesystemException("Too many redirects", "DOWNLOAD_ERROR");
                     }
-                    String location = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    if (location == null || location.trim().isEmpty()) {
-                        throw new FilesystemException("Redirect missing Location", "DOWNLOAD_ERROR");
+                    try {
+                        current = Wa2HttpPolicy.validateRedirectTransition(current, location, headers);
+                    } catch (SecurityException e) {
+                        throw new FilesystemException(e.getMessage(), "INVALID_URL");
                     }
-                    URL next = new URL(current, location.trim());
-                    if (!Wa2FileAccessGuard.isAllowedHttpDownloadUrl(next.toString())) {
-                        throw new FilesystemException("Redirect target scheme is not allowed", "INVALID_URL");
-                    }
-                    current = next;
                     continue;
                 }
                 if (status < 200 || status >= 300) {
@@ -350,7 +360,7 @@ final class Wa2FilesystemOps {
             long lastNotifyMs = 0L;
 
             try (InputStream in = conn.getInputStream();
-                 FileOutputStream out = new FileOutputStream(target)) {
+                 FileOutputStream out = new FileOutputStream(partFile)) {
                 byte[] buf = new byte[BUFFER_SIZE];
                 int n;
                 while ((n = in.read(buf)) >= 0) {
@@ -369,11 +379,13 @@ final class Wa2FilesystemOps {
                     }
                 }
                 out.flush();
+                out.getFD().sync();
             }
 
             if (cancelFlag != null && cancelFlag.get()) {
                 throw new FilesystemException("Download cancelled", "CANCELLED");
             }
+            Wa2FileAccessGuard.moveReplaceExisting(partFile, target);
             if (progressCallback != null) {
                 progressCallback.onProgress(bytesRead, contentLength);
             }
@@ -393,8 +405,8 @@ final class Wa2FilesystemOps {
                     conn.disconnect();
                 } catch (Throwable ignored) {}
             }
-            if (!completed && target.exists()) {
-                Wa2FileAccessGuard.unlinkNoFollow(target);
+            if (!completed && partFile.exists()) {
+                Wa2FileAccessGuard.unlinkNoFollow(partFile);
             }
         }
     }

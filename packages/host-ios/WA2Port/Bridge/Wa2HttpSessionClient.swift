@@ -95,8 +95,9 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
         code: "REDIRECT_WITH_CREDENTIALS_FORBIDDEN")
     }
     let url = try Wa2HttpPolicy.validateURL(rawUrl)
-    let effectiveTimeout = max(1.0, Double(timeoutMs > 0 ? timeoutMs : Wa2HttpPolicy.defaultTimeoutMs) / 1000.0)
-    let effectiveMax = maxResponseBytes > 0 ? maxResponseBytes : Wa2HttpPolicy.defaultMaxResponseBytes
+    let clampedTimeoutMs = Wa2HttpPolicy.clampTimeoutMs(timeoutMs)
+    let effectiveTimeout = Double(clampedTimeoutMs) / 1000.0
+    let effectiveMax = Wa2HttpPolicy.clampMaxResponseBytes(maxResponseBytes)
 
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: effectiveTimeout)
     request.httpMethod = upperMethod
@@ -159,6 +160,8 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
     try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
     let partURL = parentDir.appendingPathComponent(destURL.lastPathComponent + ".part")
+    let etagURL = parentDir.appendingPathComponent(destURL.lastPathComponent + ".part.etag")
+    let hasExpectedSha = (normalizedExpectedSha?.isEmpty == false)
     var existingBytes: Int64 = 0
     if resume, fm.fileExists(atPath: partURL.path),
       let attrs = try? fm.attributesOfItem(atPath: partURL.path),
@@ -168,18 +171,31 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
         existingBytes = len
       } else {
         try? fm.removeItem(at: partURL)
+        try? fm.removeItem(at: etagURL)
       }
-    } else if fm.fileExists(atPath: partURL.path) {
-      try? fm.removeItem(at: partURL)
+    } else {
+      if fm.fileExists(atPath: partURL.path) {
+        try? fm.removeItem(at: partURL)
+      }
+      if fm.fileExists(atPath: etagURL.path) {
+        try? fm.removeItem(at: etagURL)
+      }
     }
 
-    // Fast path: resumed .part already matches expectedSize -> verify SHA-256 and finalize.
+    // Fast path: resumed .part already matches expectedSize -> ONLY finalize when verified by SHA-256.
     if resume, expectedSize > 0, existingBytes == expectedSize {
-      let sha = try Self.sha256OfFile(partURL)
-      try Self.verifySha256(actual: sha, expected: normalizedExpectedSha)
-      try Self.atomicReplace(from: partURL, to: destURL)
-      onProgress(expectedSize, expectedSize)
-      return DownloadResult(size: expectedSize, sha256: sha)
+      if hasExpectedSha {
+        let sha = try Self.sha256OfFile(partURL)
+        try Self.verifySha256(actual: sha, expected: normalizedExpectedSha)
+        try Self.atomicReplace(from: partURL, to: destURL)
+        try? fm.removeItem(at: etagURL)
+        onProgress(expectedSize, expectedSize)
+        return DownloadResult(size: expectedSize, sha256: sha)
+      }
+      // Without SHA-256 we cannot trust a pre-existing complete .part; restart cleanly.
+      existingBytes = 0
+      try? fm.removeItem(at: partURL)
+      try? fm.removeItem(at: etagURL)
     }
 
     let handle = ActiveDownload()
@@ -198,38 +214,64 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
       }
     }
 
-    var request = URLRequest(url: startURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
-    request.httpMethod = "GET"
-    for (k, v) in headers {
-      request.setValue(v, forHTTPHeaderField: k)
-    }
-    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-    if existingBytes > 0 {
-      request.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
-    }
+    var written: Int64 = 0
+    var sha = ""
+    for attempt in 0..<2 {
+      let savedIfRange = existingBytes > 0 ? Self.readSmallTokenFile(etagURL) : nil
+      var request = URLRequest(
+        url: startURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+      request.httpMethod = "GET"
+      var hasExplicitIfRange = false
+      for (k, v) in headers {
+        if k.caseInsensitiveCompare("If-Range") == .orderedSame { hasExplicitIfRange = true }
+        request.setValue(v, forHTTPHeaderField: k)
+      }
+      request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+      if existingBytes > 0 {
+        request.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
+        if let savedIfRange, !hasExplicitIfRange {
+          request.setValue(savedIfRange, forHTTPHeaderField: "If-Range")
+        }
+      }
 
-    let delegate = FileDownloadDelegate(
-      initialURL: startURL,
-      requestHeaders: headers,
-      allowRedirects: !hasCreds,
-      partURL: partURL,
-      existingBytes: existingBytes,
-      expectedSize: expectedSize,
-      activeHandle: handle,
-      onProgress: onProgress
-    )
-    let config = URLSessionConfiguration.ephemeral
-    config.timeoutIntervalForRequest = 60
-    config.httpShouldSetCookies = false
-    config.httpCookieAcceptPolicy = .never
-    config.urlCache = nil
+      let delegate = FileDownloadDelegate(
+        initialURL: startURL,
+        requestHeaders: headers,
+        allowRedirects: !hasCreds,
+        partURL: partURL,
+        etagURL: etagURL,
+        existingBytes: existingBytes,
+        expectedSize: expectedSize,
+        canRestartFromZero: attempt == 0 && existingBytes > 0,
+        activeHandle: handle,
+        onProgress: onProgress
+      )
+      let config = URLSessionConfiguration.ephemeral
+      config.timeoutIntervalForRequest = 60
+      config.httpShouldSetCookies = false
+      config.httpCookieAcceptPolicy = .never
+      config.urlCache = nil
 
-    let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-    defer { session.finishTasksAndInvalidate() }
-
-    let (written, sha) = try await withCheckedThrowingContinuation {
-      (continuation: CheckedContinuation<(Int64, String), Error>) in
-      delegate.start(session: session, request: request, continuation: continuation)
+      let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+      do {
+        let pair = try await withCheckedThrowingContinuation {
+          (continuation: CheckedContinuation<(Int64, String), Error>) in
+          delegate.start(session: session, request: request, continuation: continuation)
+        }
+        session.finishTasksAndInvalidate()
+        written = pair.0
+        sha = pair.1
+        break
+      } catch is RestartFromZeroError {
+        session.finishTasksAndInvalidate()
+        existingBytes = 0
+        try? fm.removeItem(at: partURL)
+        try? fm.removeItem(at: etagURL)
+        continue
+      } catch {
+        session.finishTasksAndInvalidate()
+        throw error
+      }
     }
 
     if expectedSize > 0, written != expectedSize {
@@ -238,6 +280,7 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
     }
     try Self.verifySha256(actual: sha, expected: normalizedExpectedSha)
     try Self.atomicReplace(from: partURL, to: destURL)
+    try? fm.removeItem(at: etagURL)
     onProgress(written, expectedSize > 0 ? expectedSize : written)
     return DownloadResult(size: written, sha256: sha)
   }
@@ -276,6 +319,70 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
     if diff != 0 {
       throw CapacitorPluginError("Download SHA-256 verification failed", code: "SHA256_MISMATCH")
     }
+  }
+
+  fileprivate struct ContentRange: Sendable {
+    let start: Int64
+    let end: Int64
+    let total: Int64  // -1 if '*'
+  }
+
+  fileprivate struct RestartFromZeroError: Error {}
+
+  fileprivate static func parseContentRange(_ header: String?) -> ContentRange? {
+    guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+      raw.lowercased().hasPrefix("bytes ")
+    else { return nil }
+    let rest = raw.dropFirst(6).trimmingCharacters(in: .whitespaces)
+    guard let dash = rest.firstIndex(of: "-"),
+      let slash = rest.firstIndex(of: "/"),
+      dash > rest.startIndex,
+      slash > rest.index(after: dash)
+    else { return nil }
+    let startStr = rest[rest.startIndex..<dash].trimmingCharacters(in: .whitespaces)
+    let endStr = rest[rest.index(after: dash)..<slash].trimmingCharacters(in: .whitespaces)
+    let totalStr = rest[rest.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+    guard let start = Int64(startStr), let end = Int64(endStr), start >= 0, end >= start else {
+      return nil
+    }
+    let total: Int64
+    if totalStr == "*" {
+      total = -1
+    } else if let parsedTotal = Int64(totalStr), parsedTotal > end {
+      total = parsedTotal
+    } else {
+      return nil
+    }
+    return ContentRange(start: start, end: end, total: total)
+  }
+
+  fileprivate static func pickIfRangeValidator(etag: String?, lastModified: String?) -> String? {
+    if let etag {
+      let t = etag.trimmingCharacters(in: .whitespacesAndNewlines)
+      // RFC 9110 §13.1.5: If-Range requires a strong validator (never weak W/ ETags).
+      if !t.isEmpty, !t.hasPrefix("W/"), !Wa2HttpPolicy.hasControlChars(t) {
+        return t
+      }
+    }
+    if let lastModified {
+      let lm = lastModified.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !lm.isEmpty, !Wa2HttpPolicy.hasControlChars(lm) {
+        return lm
+      }
+    }
+    return nil
+  }
+
+  fileprivate static func readSmallTokenFile(_ url: URL) -> String? {
+    guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 512 else {
+      return nil
+    }
+    let s = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    return s.isEmpty || Wa2HttpPolicy.hasControlChars(s) ? nil : s
+  }
+
+  fileprivate static func writeSmallTokenFile(_ url: URL, value: String) {
+    try? Data(value.utf8).write(to: url, options: .atomic)
   }
 
   fileprivate static func atomicReplace(from src: URL, to dst: URL) throws {
@@ -439,8 +546,10 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
     private let requestHeaders: [String: String]
     private let allowRedirects: Bool
     private let partURL: URL
+    private let etagURL: URL
     private let existingBytes: Int64
     private let expectedSize: Int64
+    private let canRestartFromZero: Bool
     private let activeHandle: ActiveDownload
     private let onProgress: @Sendable (Int64, Int64) -> Void
 
@@ -458,8 +567,10 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
       requestHeaders: [String: String],
       allowRedirects: Bool,
       partURL: URL,
+      etagURL: URL,
       existingBytes: Int64,
       expectedSize: Int64,
+      canRestartFromZero: Bool,
       activeHandle: ActiveDownload,
       onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) {
@@ -467,8 +578,10 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
       self.requestHeaders = requestHeaders
       self.allowRedirects = allowRedirects
       self.partURL = partURL
+      self.etagURL = etagURL
       self.existingBytes = existingBytes
       self.expectedSize = expectedSize
+      self.canRestartFromZero = canRestartFromZero
       self.activeHandle = activeHandle
       self.onProgress = onProgress
       super.init()
@@ -539,10 +652,42 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
         return
       }
       let status = http.statusCode
+      if status == 416, canRestartFromZero {
+        lock.withLock { failure = RestartFromZeroError() }
+        completionHandler(.cancel)
+        return
+      }
       guard status == 200 || status == 206 else {
         lock.withLock { failure = CapacitorPluginError("Download failed (HTTP \(status))") }
         completionHandler(.cancel)
         return
+      }
+
+      if status == 206, existingBytes > 0 {
+        let cr = Wa2HttpSessionClient.parseContentRange(
+          http.value(forHTTPHeaderField: "Content-Range"))
+        let aligned =
+          cr != nil && cr!.start == existingBytes
+          && (expectedSize <= 0 || cr!.total <= 0 || cr!.total == expectedSize)
+        if !aligned {
+          lock.withLock {
+            failure =
+              canRestartFromZero
+              ? RestartFromZeroError()
+              : CapacitorPluginError("Misaligned HTTP 206 Content-Range on resume")
+          }
+          completionHandler(.cancel)
+          return
+        }
+      }
+
+      if let validator = Wa2HttpSessionClient.pickIfRangeValidator(
+        etag: http.value(forHTTPHeaderField: "ETag"),
+        lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
+      {
+        Wa2HttpSessionClient.writeSmallTokenFile(etagURL, value: validator)
+      } else if status == 200 {
+        try? FileManager.default.removeItem(at: etagURL)
       }
 
       let ok = lock.withLock { () -> Bool in

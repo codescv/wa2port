@@ -13,8 +13,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -30,6 +32,7 @@ final class Wa2SafImporter {
     static final String TRANSFER_ID = "game-folder-import";
     private static final int COPY_BUFFER_BYTES = 1 << 20; // 1 MiB
     private static final long PROGRESS_THROTTLE_MS = 100L;
+    private static final int MAX_WALK_DEPTH = 32;
 
     interface ProgressCallback {
         void onProgress(
@@ -79,7 +82,8 @@ final class Wa2SafImporter {
 
         List<Entry> entries = new ArrayList<>();
         String rootId = DocumentsContract.getTreeDocumentId(treeUri);
-        walk(treeUri, rootId, "", entries, cancelled);
+        Set<String> visitedDocIds = new HashSet<>();
+        walk(treeUri, rootId, "", entries, cancelled, visitedDocIds, 0);
 
         long totalBytes = 0L;
         long alreadyThere = 0L;
@@ -174,9 +178,14 @@ final class Wa2SafImporter {
         String docId,
         String prefix,
         List<Entry> out,
-        AtomicBoolean cancelled
+        AtomicBoolean cancelled,
+        Set<String> visitedDocIds,
+        int depth
     ) throws IOException {
         if (cancelled.get()) throw new IOException("Import cancelled");
+        if (depth > MAX_WALK_DEPTH || docId == null || !visitedDocIds.add(docId)) {
+            return;
+        }
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
         String[] proj = new String[] {
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -191,7 +200,12 @@ final class Wa2SafImporter {
                     if (cancelled.get()) throw new IOException("Import cancelled");
                     String id = c.getString(0);
                     String name = c.getString(1);
-                    if (name == null || name.isEmpty() || "..".equals(name) || name.contains("/") || name.contains("\\")) {
+                    if (name == null
+                        || name.isEmpty()
+                        || ".".equals(name)
+                        || "..".equals(name)
+                        || name.contains("/")
+                        || name.contains("\\")) {
                         continue;
                     }
                     String mime = c.getString(2);
@@ -206,7 +220,7 @@ final class Wa2SafImporter {
             }
         }
         for (String[] sub : subDirs) {
-            walk(treeUri, sub[0], prefix + sub[1] + "/", out, cancelled);
+            walk(treeUri, sub[0], prefix + sub[1] + "/", out, cancelled, visitedDocIds, depth + 1);
         }
     }
 
@@ -215,8 +229,15 @@ final class Wa2SafImporter {
             ParcelFileDescriptor pfd = context.getContentResolver().openFileDescriptor(uri, "r");
             if (pfd != null) {
                 ParcelInput fis = new ParcelInput(pfd);
-                fis.getChannel().position(offset);
-                return fis;
+                try {
+                    fis.getChannel().position(offset);
+                    return fis;
+                } catch (IOException | RuntimeException e) {
+                    try {
+                        fis.close();
+                    } catch (IOException ignored) {}
+                    throw e;
+                }
             }
         }
         InputStream input = context.getContentResolver().openInputStream(uri);

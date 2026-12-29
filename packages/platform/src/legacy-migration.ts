@@ -127,24 +127,29 @@ export function normalizeSyncStateJson(rawJson: string): {
  * 5. Atomically commit `migration_v2.json` sentinel (`schema: 2, completed: true`).
  * 6. Invoke `markLegacyMigrated()` ONLY after Steps 2–5 succeed and commit.
  */
+export async function isLegacyMigrationComplete(
+  io: Pick<LegacyMigrationIO, 'readTextFile'>,
+): Promise<boolean> {
+  const existingSentinel = await io.readTextFile(MIGRATION_SENTINEL_PATH);
+  if (!existingSentinel) return false;
+  try {
+    const parsed = JSON.parse(existingSentinel) as Record<string, unknown>;
+    return parsed.schema === 2 && parsed.completed === true;
+  } catch {
+    return false;
+  }
+}
+
 export async function runLegacyMigration(io: LegacyMigrationIO): Promise<LegacyMigrationReport> {
   // Step 1: Sentinel check
-  const existingSentinel = await io.readTextFile(MIGRATION_SENTINEL_PATH);
-  if (existingSentinel) {
-    try {
-      const parsed = JSON.parse(existingSentinel) as Record<string, unknown>;
-      if (parsed.schema === 2 && parsed.completed === true) {
-        return {
-          performed: false,
-          fromPlatform: 'none',
-          migratedSecretCount: 0,
-          syncStatesNormalized: 0,
-          legacyVertexProjectReset: false,
-        };
-      }
-    } catch {
-      // Corrupt sentinel — proceed with idempotent replay.
-    }
+  if (await isLegacyMigrationComplete(io)) {
+    return {
+      performed: false,
+      fromPlatform: 'none',
+      migratedSecretCount: 0,
+      syncStatesNormalized: 0,
+      legacyVertexProjectReset: false,
+    };
   }
 
   let exported: LegacyExportResult;

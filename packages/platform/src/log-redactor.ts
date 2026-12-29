@@ -6,10 +6,13 @@
  */
 
 const SECRET_KEY_CORE =
-  '(?:[A-Za-z0-9]+[_-])*' +
-  '(?:pass(?:word|phrase)?|passwd|pwd|psk|secret' +
-  '|client[_-]secret|access[_-]token|refresh[_-]token|id[_-]token|code[_-]verifier' +
-  '|api[_-]?key|x[_-](?:goog[_-])?api[_-]key|private[_-]?key|extra[_-]?headers|pin)';
+  '(?:' +
+  '(?:[A-Za-z0-9_-]*)(?:pass(?:word|phrase)?|passwd|pwd|psk|secret' +
+  '|access[_-]?token(?:[_-]?value)?|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|bearer[_-]?token' +
+  '|code[_-]?verifier|verifier|assertion' +
+  '|api[_-]?key|x[_-](?:goog[_-])?api[_-]?key|private[_-]?key|extra[_-]?headers)' +
+  '|(?:[A-Za-z0-9]+[_-])*pin' +
+  ')';
 
 const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
@@ -35,14 +38,21 @@ const SINGLE_QUOTED_SECRET_RE = new RegExp(
 );
 
 const QUERY_SECRET_RE =
-  /([?&](?:key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|code[_-]?verifier|pass(?:word|phrase)?|passwd|pwd|secret|code)=)((?:(?!\\n)[^&\s#"'<>])+)/gi;
+  /([?&](?:key|[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|code[_-]?verifier|verifier|assertion|pass(?:word|phrase)?|passwd|pwd|secret|token)|code)=)((?:(?!\\n)[^&\s#"'<>])+)/gi;
 
 const KV_SECRET_RE = new RegExp(
   `(^|[^A-Za-z0-9_-]|\\\\n)(${SECRET_KEY_CORE})(\\s*[:=]\\s*)("[^"]+"|'[^']+'|(?:(?!\\\\n)[^\\s&;,\\)\\]\\}"'<>])+)`,
   'gi',
 );
 
+// Bare credential token shapes (idempotent — `<redacted>` never re-matches).
 const GOOGLE_API_KEY_RE = /(^|[^A-Za-z0-9_-]|\\n)AIza[0-9A-Za-z_-]{20,}/g;
+const GOOGLE_OAUTH_ACCESS_RE = /(^|[^A-Za-z0-9_.-]|\\n)ya29\.[0-9A-Za-z._-]{8,}/g;
+const GOOGLE_OAUTH_REFRESH_RE = /(^|[^A-Za-z0-9_/-]|\\n)1\/\/[0-9A-Za-z._-]{8,}/g;
+const OPENAI_API_KEY_RE = /(^|[^A-Za-z0-9_-]|\\n)sk-(?:proj-|live-|test-)?[0-9A-Za-z_-]{12,}/g;
+const GOOGLE_CLIENT_SECRET_RE = /(^|[^A-Za-z0-9_-]|\\n)GOCSPX-[0-9A-Za-z_-]{10,}/g;
+const BARE_JWT_RE =
+  /(^|[^A-Za-z0-9_.-]|\\n)eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}/g;
 
 const JSON_SESSION_TOKEN_RE = /("(?:tok|token)"\s*:\s*")((?:\\.|[^"\\])*)(")/gi;
 
@@ -82,6 +92,11 @@ export function redactSecrets(input: string): string {
     return `${lead}${key}${sep}<redacted>`;
   });
   out = out.replace(GOOGLE_API_KEY_RE, '$1<redacted>');
+  out = out.replace(GOOGLE_OAUTH_ACCESS_RE, '$1<redacted>');
+  out = out.replace(GOOGLE_OAUTH_REFRESH_RE, '$1<redacted>');
+  out = out.replace(OPENAI_API_KEY_RE, '$1<redacted>');
+  out = out.replace(GOOGLE_CLIENT_SECRET_RE, '$1<redacted>');
+  out = out.replace(BARE_JWT_RE, '$1<redacted>');
   out = out.replace(JSON_SESSION_TOKEN_RE, (_m, prefix: string, val: string, suffix: string) => {
     return `${prefix}${maskSessionToken(val)}${suffix}`;
   });

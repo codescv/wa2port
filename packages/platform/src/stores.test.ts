@@ -197,6 +197,38 @@ describe('SettingsStore, SaveStore, OPFS, ResourceSources, APK updater support',
     expect(nextTextScalePreset(90)).toBe(100);
   });
 
+  it('SettingsStore.load never wipes legacy secrets on native when migration_v2.json is absent or migrationFailed', async () => {
+    const rawLegacy = JSON.stringify({
+      orientation: 'LANDSCAPE',
+      ai: { geminiApiKey: 'legacy-secret-must-survive', extraHeaders: 'X-Auth: keep-me' },
+    });
+
+    const androidPlat = createMockPlatformServices({ platform: 'android' });
+    await androidPlat.writeTextFileAtomic('settings.json', rawLegacy);
+    const store = new SettingsStore(androidPlat);
+
+    // Without migration_v2.json sentinel, load() returns clean in-memory settings but leaves disk untouched.
+    const loadedBefore = await store.load();
+    expect(loadedBefore.orientation).toBe('PORTRAIT');
+    expect(await androidPlat.readTextFile('settings.json')).toBe(rawLegacy);
+
+    // Explicit migrationFailed / skipAutoPersist also blocks overwrite even on web.
+    const webPlat = createMockPlatformServices({ platform: 'web' });
+    await webPlat.writeTextFileAtomic('settings.json', rawLegacy);
+    await new SettingsStore(webPlat).load({ migrationFailed: true });
+    expect(await webPlat.readTextFile('settings.json')).toBe(rawLegacy);
+
+    // Once migration_v2.json confirms completion, auto-persist is allowed on native.
+    await androidPlat.writeTextFileAtomic(
+      'migration_v2.json',
+      JSON.stringify({ schema: 2, completed: true }),
+    );
+    await store.load();
+    const afterMigration = await androidPlat.readTextFile('settings.json');
+    expect(afterMigration).not.toContain('legacy-secret-must-survive');
+    expect(afterMigration).not.toContain('keep-me');
+  });
+
   it('SaveStore manages quick.prev undo, slot locks, and latestContinuable ignoring undo.json', async () => {
     const plat = createMockPlatformServices();
     const store = new SaveStore(plat, 'saves', () => 5000);
@@ -275,6 +307,22 @@ describe('SettingsStore, SaveStore, OPFS, ResourceSources, APK updater support',
     expect(Array.from(iosBytes)).toEqual([9, 8]);
     expect(iosCalls[0]!.url).toBe('capacitor://localhost/_wa2_asset_/IC/MV070.pak');
     expect((iosCalls[0]!.init?.headers as Record<string, string>).Range).toBe('bytes=100-101');
+
+    // Rejects NaN / negative length and rejects HTTP 200 fallback when offset > 0.
+    await expect(androidSrc.readRange('VOICE.PAK', 0, Number.NaN)).rejects.toThrow(RangeError);
+    await expect(androidSrc.readRange('VOICE.PAK', 0, -5)).rejects.toThrow(RangeError);
+    const badRangeSrc = new CapacitorResourceSource({
+      platform: 'android',
+      rootInfo: {
+        available: true,
+        displayLabel: '/ext/wa2',
+        baseUrl: 'https://localhost/_wa2_asset_/',
+        source: 'external-files',
+      },
+      native: { async listResources() { return { entries: [] }; } },
+      fetchImpl: async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 }),
+    });
+    await expect(badRangeSrc.readRange('VOICE.PAK', 64, 4)).rejects.toThrow(/HTTP 200/);
   });
 
   it('FsaResourceSource and FileListResourceSource read ranges via zero-copy File.slice', async () => {
