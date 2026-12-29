@@ -138,4 +138,84 @@ public class Wa2AssetRangeHandlerTest {
         }
         assertArrayEquals(marker, readBack);
     }
+
+    @Test
+    public void resolveEffectiveRangeHeader_supportsQueryParamStartAndEndOver4GiB() throws Exception {
+        long size = 5_000_000_000L; // > 4 GiB
+        long start = 4_294_967_312L;
+        long end = start + 15L;
+
+        // No Range header on the wire -> ?start=&end= maps cleanly to bytes=<start>-<end>.
+        String eff = Wa2AssetRangeHandler.resolveEffectiveRangeHeader(
+            null,
+            Long.toString(start),
+            Long.toString(end)
+        );
+        assertEquals("bytes=" + start + "-" + end, eff);
+
+        Wa2AssetRangeHandler.ByteRange parsed = Wa2AssetRangeHandler.parseRangeHeader(eff, size);
+        assertEquals(Wa2AssetRangeHandler.ByteRange.KIND_PARTIAL, parsed.kind);
+        assertEquals(start, parsed.start);
+        assertEquals(end, parsed.end);
+        assertEquals(16L, parsed.length());
+
+        // Open-ended ?start=<n> without end reads to EOF.
+        String openEnded = Wa2AssetRangeHandler.resolveEffectiveRangeHeader(null, Long.toString(start), null);
+        assertEquals("bytes=" + start + "-", openEnded);
+        Wa2AssetRangeHandler.ByteRange openParsed = Wa2AssetRangeHandler.parseRangeHeader(openEnded, size);
+        assertEquals(Wa2AssetRangeHandler.ByteRange.KIND_PARTIAL, openParsed.kind);
+        assertEquals(size - 1L, openParsed.end);
+
+        // Out-of-bounds ?start= returns unsatisfiable (416).
+        String oob = Wa2AssetRangeHandler.resolveEffectiveRangeHeader(null, Long.toString(size), Long.toString(size + 10L));
+        assertEquals(
+            Wa2AssetRangeHandler.ByteRange.KIND_UNSATISFIABLE,
+            Wa2AssetRangeHandler.parseRangeHeader(oob, size).kind
+        );
+
+        // Absent both Range header and ?start= returns null (full 200).
+        assertNull(Wa2AssetRangeHandler.resolveEffectiveRangeHeader(null, null, null));
+
+        // Explicit Range header takes precedence when present.
+        assertEquals(
+            "bytes=0-3",
+            Wa2AssetRangeHandler.resolveEffectiveRangeHeader("bytes=0-3", "10", "20")
+        );
+
+        // End-to-end FileChannel read using the resolved ?start=&end= ByteRange on a >4 GiB sparse file.
+        File sparse = tmp.newFile("query_range_sparse.bin");
+        byte[] marker = "QUERY_RANGE_4GB!".getBytes(StandardCharsets.US_ASCII);
+        try (FileChannel ch = FileChannel.open(
+            sparse.toPath(),
+            StandardOpenOption.WRITE,
+            StandardOpenOption.SPARSE
+        )) {
+            ch.position(start);
+            ByteBuffer bb = ByteBuffer.wrap(marker);
+            while (bb.hasRemaining()) ch.write(bb);
+        }
+        String qHeader = Wa2AssetRangeHandler.resolveEffectiveRangeHeader(
+            null,
+            Long.toString(start),
+            Long.toString(start + marker.length - 1L)
+        );
+        Wa2AssetRangeHandler.ByteRange qRange =
+            Wa2AssetRangeHandler.parseRangeHeader(qHeader, sparse.length());
+        assertEquals(Wa2AssetRangeHandler.ByteRange.KIND_PARTIAL, qRange.kind);
+        byte[] actual = new byte[(int) qRange.length()];
+        try (InputStream is = new Wa2AssetRangeHandler.FileChannelRangeInputStream(
+            sparse,
+            qRange.start,
+            qRange.length()
+        )) {
+            int off = 0;
+            while (off < actual.length) {
+                int n = is.read(actual, off, actual.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+            assertEquals(actual.length, off);
+        }
+        assertArrayEquals(marker, actual);
+    }
 }

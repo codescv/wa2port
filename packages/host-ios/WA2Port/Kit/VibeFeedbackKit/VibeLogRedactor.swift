@@ -6,6 +6,11 @@ import Foundation
 ///
 /// Invariant: `redact(redact(x)) == redact(x)` for all inputs.
 public enum VibeLogRedactor {
+  private static let pemPrivateKeyRegex = try! NSRegularExpression(
+    pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+    options: []
+  )
+
   private static let wifiPasswordRegex = try! NSRegularExpression(
     pattern: #"(?i)(WIFI:(?:(?:\\.|[^;\\\r\n])*;)*?P:)((?:\\.|[^;\\\r\n])++)(;|\r|\n|$)"#,
     options: []
@@ -27,7 +32,7 @@ public enum VibeLogRedactor {
   )
 
   private static let secretKeyBody =
-    #"(?:[A-Za-z0-9]+[._-])*(?:pass|password|passwd|pwd|passphrase|psk|secret|client[_-]secret|access[_-]token|refresh[_-]token|id[_-]token|api[_-]key|apikey|x[_-]api[_-]key|x[_-]goog[_-]api[_-]key|pin)"#
+    #"(?:[A-Za-z0-9]+[._-])*(?:pass|password|passwd|pwd|passphrase|psk|secret|client[_-]secret|access[_-]token|refresh[_-]token|id[_-]token|code[_-]verifier|api[_-]key|apikey|x[_-]api[_-]key|x[_-]goog[_-]api[_-]key|private[_-]key|extra[_-]headers|pin)"#
 
   private static let jsonSecretRegex = try! NSRegularExpression(
     pattern: #"(?i)(""# + secretKeyBody + #""\s*:\s*")((?:\\.|[^"\\])++)(")"#,
@@ -104,6 +109,9 @@ public enum VibeLogRedactor {
     guard !input.isEmpty else { return input }
     var text = input
 
+    text = replaceRegex(pemPrivateKeyRegex, in: text) { _, _ in
+      "<redacted-private-key>"
+    }
     text = replaceRegex(wifiPasswordRegex, in: text) { ns, match in
       let prefix = ns.substring(with: match.range(at: 1))
       let suffix = ns.substring(with: match.range(at: 3))
