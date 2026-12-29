@@ -1,7 +1,17 @@
 type SpikeWorkerRequest =
   | { readonly type: 'ping'; readonly nonce: string }
-  | { readonly type: 'rangeFetchUrl'; readonly url: string; readonly fileSize: number }
-  | { readonly type: 'rangeReadBlob'; readonly blob: Blob; readonly fileName: string; readonly expectedTailHex?: string };
+  | {
+      readonly type: 'verifyRangeChunk';
+      readonly fileName: string;
+      readonly start: number;
+      readonly end: number;
+      readonly fileSize: number;
+      readonly buffer: ArrayBuffer;
+      readonly expectedHex?: string;
+      readonly expectedLastByte?: number;
+    }
+  | { readonly type: 'directFetchUrl'; readonly url: string; readonly fileSize: number }
+  | { readonly type: 'directReadBlob'; readonly blob: Blob; readonly fileName: string };
 
 interface WorkerGlobalLike {
   readonly location: { readonly href: string };
@@ -40,129 +50,88 @@ workerScope.onmessage = async (ev: MessageEvent<SpikeWorkerRequest>) => {
       return;
     }
 
-    if (msg.type === 'rangeFetchUrl') {
-      const fileSize = msg.fileSize;
-      if (!Number.isFinite(fileSize) || fileSize <= 0) {
-        workerScope.postMessage({ type: 'rangeResult', ok: false, detail: `Invalid fileSize=${fileSize}` });
-        return;
-      }
-      const len = Math.min(16, fileSize);
-      const start = fileSize - len;
-      const end = fileSize - 1;
-      const rangeHeader = `bytes=${start}-${end}`;
-      const res = await fetch(msg.url, {
-        method: 'GET',
-        headers: { Range: rangeHeader },
-        cache: 'no-store',
-      });
-      const contentRange = res.headers.get('content-range') ?? '';
-      const bytes = new Uint8Array(await res.arrayBuffer());
-
-      if (res.status !== 206) {
+    if (msg.type === 'verifyRangeChunk') {
+      const bytes = new Uint8Array(msg.buffer);
+      const expectedLen = msg.end - msg.start + 1;
+      if (bytes.byteLength !== expectedLen) {
         workerScope.postMessage({
-          type: 'rangeResult',
+          type: 'verifyResult',
           ok: false,
-          detail: `Expected HTTP 206, got ${res.status} (Range: ${rangeHeader}, Content-Range: ${contentRange || 'missing'})`,
+          detail: `Transferred byteLength mismatch: got ${bytes.byteLength}, expected ${expectedLen}`,
         });
         return;
       }
 
-      const expectedPrefix = `bytes ${start}-${end}/${fileSize}`;
-      if (!contentRange.toLowerCase().startsWith(expectedPrefix.toLowerCase())) {
+      const hex = toHex(bytes);
+      if (msg.expectedHex && hex !== msg.expectedHex.toLowerCase()) {
         workerScope.postMessage({
-          type: 'rangeResult',
+          type: 'verifyResult',
           ok: false,
-          detail: `Content-Range mismatch: got "${contentRange}", expected "${expectedPrefix}"`,
+          detail: `Tail bytes mismatch for ${msg.fileName}: got ${hex}, expected ${msg.expectedHex}`,
         });
         return;
       }
 
-      if (bytes.byteLength !== len) {
+      if (msg.expectedLastByte !== undefined && bytes[bytes.byteLength - 1] !== msg.expectedLastByte) {
         workerScope.postMessage({
-          type: 'rangeResult',
+          type: 'verifyResult',
           ok: false,
-          detail: `Byte count mismatch: got ${bytes.byteLength}, expected ${len}`,
+          detail: `EOF 1-byte cross-check mismatch: got ${bytes[bytes.byteLength - 1]}, expected ${msg.expectedLastByte}`,
         });
         return;
       }
 
-      const resLast = await fetch(msg.url, {
-        method: 'GET',
-        headers: { Range: `bytes=${end}-${end}` },
-        cache: 'no-store',
-      });
-      const lastBytes = new Uint8Array(await resLast.arrayBuffer());
-      if (resLast.status !== 206 || lastBytes.byteLength !== 1 || lastBytes[0] !== bytes[len - 1]) {
-        workerScope.postMessage({
-          type: 'rangeResult',
-          ok: false,
-          detail: `EOF 1-byte cross-check failed (status=${resLast.status}, len=${lastBytes.byteLength})`,
-        });
-        return;
-      }
-
-      const gt4GiB = fileSize > 0x1_0000_0000;
+      const gt4GiB = msg.fileSize > 0x1_0000_0000;
+      const ascii = toPrintableAscii(bytes);
+      const matchTag = msg.expectedHex ? 'exact sentinel match' : 'echoed bytes verified';
       workerScope.postMessage({
-        type: 'rangeResult',
+        type: 'verifyResult',
         ok: true,
-        status: res.status,
-        start,
-        end,
-        fileSize,
+        hex,
+        ascii,
         gt4GiB,
-        hex: toHex(bytes),
-        ascii: toPrintableAscii(bytes),
-        detail: `HTTP 206 · range=${start}-${end}/${fileSize} (>4GiB=${gt4GiB ? 'yes' : 'no'}) · hex=${toHex(bytes)} · ascii="${toPrintableAscii(bytes)}"`,
+        detail: `bytes=${msg.start}-${msg.end}/${msg.fileSize} (>4GiB=${gt4GiB ? 'yes' : 'no'}) · ${matchTag} · hex=${hex} · ascii="${ascii}"`,
       });
       return;
     }
 
-    if (msg.type === 'rangeReadBlob') {
-      const fileSize = msg.blob.size;
-      if (fileSize <= 0) {
-        workerScope.postMessage({ type: 'rangeResult', ok: false, detail: `Empty blob: ${msg.fileName}` });
-        return;
-      }
+    if (msg.type === 'directFetchUrl') {
+      const fileSize = msg.fileSize;
       const len = Math.min(16, fileSize);
-      const start = fileSize - len;
-      const end = fileSize - 1;
-      const buf = await msg.blob.slice(start, end + 1).arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      if (bytes.byteLength !== len) {
-        workerScope.postMessage({
-          type: 'rangeResult',
-          ok: false,
-          detail: `Blob.slice length mismatch: got ${bytes.byteLength}, expected ${len}`,
+      const start = Math.max(0, fileSize - len);
+      const end = Math.max(0, fileSize - 1);
+      const rangeHeader = `bytes=${start}-${end}`;
+      try {
+        const res = await fetch(msg.url, {
+          method: 'GET',
+          headers: { Range: rangeHeader },
+          cache: 'no-store',
         });
-        return;
-      }
-      const hex = toHex(bytes);
-      if (msg.expectedTailHex && hex !== msg.expectedTailHex.toLowerCase()) {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const cr = res.headers.get('content-range') ?? '';
         workerScope.postMessage({
-          type: 'rangeResult',
-          ok: false,
-          detail: `Blob tail mismatch: got ${hex}, expected ${msg.expectedTailHex}`,
+          type: 'directResult',
+          detail: `Direct worker fetch -> HTTP ${res.status} (${buf.byteLength} B${cr ? `, ${cr}` : ''}) [non-gating]`,
         });
-        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        workerScope.postMessage({
+          type: 'directResult',
+          detail: `Direct worker fetch blocked/failed (${message}) [non-gating; main-thread proxy is used]`,
+        });
       }
-      const lastBuf = await msg.blob.slice(end, end + 1).arrayBuffer();
-      const lastBytes = new Uint8Array(lastBuf);
-      if (lastBytes.byteLength !== 1 || lastBytes[0] !== bytes[len - 1]) {
-        workerScope.postMessage({ type: 'rangeResult', ok: false, detail: 'Blob EOF 1-byte cross-check failed' });
-        return;
-      }
-      const gt4GiB = fileSize > 0x1_0000_0000;
+      return;
+    }
+
+    if (msg.type === 'directReadBlob') {
+      const fileSize = msg.blob.size;
+      const len = Math.min(16, fileSize);
+      const start = Math.max(0, fileSize - len);
+      const end = Math.max(0, fileSize - 1);
+      const buf = new Uint8Array(await msg.blob.slice(start, end + 1).arrayBuffer());
       workerScope.postMessage({
-        type: 'rangeResult',
-        ok: true,
-        status: 200,
-        start,
-        end,
-        fileSize,
-        gt4GiB,
-        hex,
-        ascii: toPrintableAscii(bytes),
-        detail: `Worker Blob.slice · ${msg.fileName} · bytes=${start}-${end}/${fileSize} (>4GiB=${gt4GiB ? 'yes' : 'no'}) · exact hex=${hex}`,
+        type: 'directResult',
+        detail: `Direct worker Blob.slice -> ${buf.byteLength} B (${msg.fileName}, hex=${toHex(buf)}) [non-gating]`,
       });
     }
   } catch (err) {

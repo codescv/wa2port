@@ -11,5 +11,7 @@ describe('@wa2port/ui scaffold', () => {
     expect(screen.getByTestId('spike-row-range_fetch')).toBeTruthy();
     expect(screen.getByTestId('spike-row-audio_worklet')).toBeTruthy();
     expect(screen.getByTestId('spike-row-webgl2_lut')).toBeTruthy();
+    expect(screen.getByTestId('spike-row-worker_direct_fetch').getAttribute('data-gating')).toBe('false');
+    expect(typeof window.__wa2SpikeRerun).toBe('function');
   });
 });

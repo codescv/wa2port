@@ -211,6 +211,21 @@ body,
   border-color: var(--wa2-run-border);
 }
 
+.wa2-badge-info {
+  background: rgba(125, 211, 252, 0.14);
+  color: #7dd3fc;
+  border-color: rgba(125, 211, 252, 0.32);
+}
+
+.wa2-non-gating-note {
+  margin-top: 2px;
+  font-size: 0.66rem;
+  font-weight: 500;
+  color: var(--wa2-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
 .wa2-preview-row {
   display: flex;
   align-items: center;

@@ -4,26 +4,50 @@ import {
   getSpikeEnvironment,
   runAudioWorkletSpike,
   runModuleWorkerSpike,
-  runRangeFetchSpike,
+  runRangeFetchSpikes,
   runWebGl2LutSpike,
   type SpikeCheckResult,
+  type SpikeRunSummary,
 } from './run-spikes.js';
 
+declare global {
+  interface Window {
+    __wa2SpikeRerun?: () => Promise<SpikeRunSummary>;
+    __wa2SpikeLastResult?: SpikeRunSummary;
+  }
+}
+
 const INITIAL_ROWS: readonly SpikeCheckResult[] = [
-  { id: 'module_worker', label: 'ES Module Worker', status: 'RUNNING', durationMs: 0, detail: 'Running…' },
-  { id: 'range_fetch', label: 'Worker Range Fetch', status: 'RUNNING', durationMs: 0, detail: 'Running…' },
-  { id: 'audio_worklet', label: 'AudioWorklet', status: 'RUNNING', durationMs: 0, detail: 'Running…' },
-  { id: 'webgl2_lut', label: 'WebGL2 + 256×1 LUT', status: 'RUNNING', durationMs: 0, detail: 'Running…' },
+  { id: 'module_worker', label: 'ES Module Worker', status: 'RUNNING', gating: true, durationMs: 0, detail: 'Running…' },
+  {
+    id: 'range_fetch',
+    label: 'Main-Thread Range Proxy → Worker',
+    status: 'RUNNING',
+    gating: true,
+    durationMs: 0,
+    detail: 'Running…',
+  },
+  { id: 'audio_worklet', label: 'AudioWorklet', status: 'RUNNING', gating: true, durationMs: 0, detail: 'Running…' },
+  { id: 'webgl2_lut', label: 'WebGL2 + 256×1 LUT', status: 'RUNNING', gating: true, durationMs: 0, detail: 'Running…' },
+  {
+    id: 'worker_direct_fetch',
+    label: 'Worker Direct Fetch (Info)',
+    status: 'RUNNING',
+    gating: false,
+    durationMs: 0,
+    detail: 'Probing (non-gating)…',
+  },
 ];
 
 export function SpikePage() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const selectedFileRef = useRef<File | null>(null);
   const [rows, setRows] = useState<readonly SpikeCheckResult[]>(INITIAL_ROWS);
   const [running, setRunning] = useState(true);
   const [resourceRoot, setResourceRoot] = useState<ResourceRootInfo | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
 
-  const executeAll = useCallback(async (fileOverride: File | null) => {
+  const executeAll = useCallback(async (fileOverride: File | null): Promise<SpikeRunSummary> => {
     setRunning(true);
     setRows(INITIAL_ROWS);
 
@@ -32,21 +56,45 @@ export function SpikePage() {
 
     const [workerRes, rangeRes, workletRes] = await Promise.all([
       runModuleWorkerSpike(),
-      runRangeFetchSpike(fileOverride),
+      runRangeFetchSpikes(fileOverride),
       runAudioWorkletSpike(),
     ]);
 
+    const finalRows: readonly SpikeCheckResult[] = [
+      workerRes,
+      rangeRes.gatingResult,
+      workletRes,
+      webgl,
+      rangeRes.directInfoResult,
+    ];
+    const gatingRows = finalRows.filter((r) => r.gating);
+    const gatingPassed = gatingRows.filter((r) => r.status === 'PASS').length;
+    const summary: SpikeRunSummary = {
+      rows: finalRows,
+      gatingPassed,
+      gatingTotal: gatingRows.length,
+      allGatingPassed: gatingPassed === gatingRows.length,
+      resourceRoot: rangeRes.resourceRoot,
+    };
+
+    window.__wa2SpikeLastResult = summary;
     setResourceRoot(rangeRes.resourceRoot);
-    setRows([workerRes, rangeRes.result, workletRes, webgl]);
+    setRows(finalRows);
     setRunning(false);
+    return summary;
   }, []);
 
   useEffect(() => {
+    window.__wa2SpikeRerun = () => executeAll(selectedFileRef.current);
     void executeAll(null);
+    return () => {
+      delete window.__wa2SpikeRerun;
+    };
   }, [executeAll]);
 
   const handleFileChange = (ev: ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0] ?? null;
+    selectedFileRef.current = file;
     setSelectedFile(file);
     if (file) {
       void executeAll(file);
@@ -54,8 +102,9 @@ export function SpikePage() {
   };
 
   const env = getSpikeEnvironment(resourceRoot);
-  const passCount = rows.filter((r) => r.status === 'PASS').length;
-  const allPass = !running && passCount === rows.length;
+  const gatingRows = rows.filter((r) => r.gating);
+  const passCount = gatingRows.filter((r) => r.status === 'PASS').length;
+  const allPass = !running && passCount === gatingRows.length;
 
   return (
     <main className="wa2-spike-shell">
@@ -63,7 +112,7 @@ export function SpikePage() {
         <div>
           <h1 className="wa2-spike-title">WA2Port v{WA2_APP_VERSION} · M0 Spike</h1>
           <p className="wa2-spike-subtitle">
-            Build {WA2_BUILD_NUMBER} · Platform capability probe (Worker, Range 206, AudioWorklet, WebGL2 LUT)
+            Build {WA2_BUILD_NUMBER} · Platform capability probe (Worker, Main-Thread Range Proxy, AudioWorklet, WebGL2 LUT)
           </p>
         </div>
         <div className="wa2-spike-actions">
@@ -91,9 +140,9 @@ export function SpikePage() {
         }`}
         data-testid="spike-summary"
       >
-        <span>{running ? 'Running M0 checks…' : allPass ? 'ALL CHECKS PASSED' : 'CHECKS NEED ATTENTION'}</span>
+        <span>{running ? 'Running M0 checks…' : allPass ? 'ALL GATING CHECKS PASSED' : 'GATING CHECKS NEED ATTENTION'}</span>
         <span>
-          {passCount} / {rows.length} PASS
+          {passCount} / {gatingRows.length} PASS
         </span>
       </div>
 
@@ -129,8 +178,16 @@ export function SpikePage() {
           </thead>
           <tbody>
             {rows.map((row) => (
-              <tr key={row.id} data-testid={`spike-row-${row.id}`} data-status={row.status}>
-                <td className="wa2-check-name">{row.id}</td>
+              <tr
+                key={row.id}
+                data-testid={`spike-row-${row.id}`}
+                data-status={row.status}
+                data-gating={row.gating ? 'true' : 'false'}
+              >
+                <td className="wa2-check-name">
+                  {row.id}
+                  {!row.gating && <div className="wa2-non-gating-note">non-gating</div>}
+                </td>
                 <td>
                   <span
                     className={`wa2-badge ${
@@ -138,7 +195,9 @@ export function SpikePage() {
                         ? 'wa2-badge-pass'
                         : row.status === 'FAIL'
                           ? 'wa2-badge-fail'
-                          : 'wa2-badge-running'
+                          : row.status === 'INFO'
+                            ? 'wa2-badge-info'
+                            : 'wa2-badge-running'
                     }`}
                     data-testid={`spike-status-${row.id}`}
                   >

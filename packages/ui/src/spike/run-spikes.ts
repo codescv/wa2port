@@ -2,15 +2,25 @@ import { Wa2Native, getPlatformName, isNativePlatform, type ResourceRootInfo } f
 import workletDirectUrl from './spike-worklet-processor.js?url';
 import workletSourceCode from './spike-worklet-processor.js?raw';
 
-export type SpikeId = 'module_worker' | 'range_fetch' | 'audio_worklet' | 'webgl2_lut';
-export type SpikeStatus = 'RUNNING' | 'PASS' | 'FAIL';
+export type GatingSpikeId = 'module_worker' | 'range_fetch' | 'audio_worklet' | 'webgl2_lut';
+export type SpikeId = GatingSpikeId | 'worker_direct_fetch';
+export type SpikeStatus = 'RUNNING' | 'PASS' | 'FAIL' | 'INFO';
 
 export interface SpikeCheckResult {
   readonly id: SpikeId;
   readonly label: string;
   readonly status: SpikeStatus;
+  readonly gating: boolean;
   readonly durationMs: number;
   readonly detail: string;
+}
+
+export interface SpikeRunSummary {
+  readonly rows: readonly SpikeCheckResult[];
+  readonly gatingPassed: number;
+  readonly gatingTotal: number;
+  readonly allGatingPassed: boolean;
+  readonly resourceRoot: ResourceRootInfo | null;
 }
 
 export interface SpikeEnvironmentInfo {
@@ -20,11 +30,12 @@ export interface SpikeEnvironmentInfo {
   readonly resourceRoot: ResourceRootInfo | null;
 }
 
-const VIRTUAL_TAIL = new Uint8Array([
+/** Expected 16-byte tail sentinel (`WA2SPIKE\x00\x01\x02\x03\xde\xad\xbe\xef`). */
+export const SPIKE_SENTINEL_BYTES = new Uint8Array([
   0x57, 0x41, 0x32, 0x53, 0x50, 0x49, 0x4b, 0x45,
   0x00, 0x01, 0x02, 0x03, 0xde, 0xad, 0xbe, 0xef,
 ]);
-const VIRTUAL_TAIL_HEX = '5741325350494b4500010203deadbeef';
+export const SPIKE_SENTINEL_HEX = '5741325350494b4500010203deadbeef';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -80,6 +91,7 @@ export async function runModuleWorkerSpike(): Promise<SpikeCheckResult> {
       id: 'module_worker',
       label: 'ES Module Worker',
       status: 'PASS',
+      gating: true,
       durationMs: elapsed,
       detail: `pong OK (${elapsed} ms) · ${reply.workerHref}`,
     };
@@ -88,6 +100,7 @@ export async function runModuleWorkerSpike(): Promise<SpikeCheckResult> {
       id: 'module_worker',
       label: 'ES Module Worker',
       status: 'FAIL',
+      gating: true,
       durationMs: Math.round(performance.now() - t0),
       detail: err instanceof Error ? err.message : String(err),
     };
@@ -104,140 +117,272 @@ function encodeRelPath(relPath: string): string {
     .join('/');
 }
 
-export async function runRangeFetchSpike(
+interface NativeProbeTarget {
+  readonly resourceRoot: ResourceRootInfo;
+  readonly probeName: string;
+  readonly probeSize: number;
+  readonly probeUrl: string;
+}
+
+async function resolveNativeProbeTarget(): Promise<
+  { readonly ok: true; readonly target: NativeProbeTarget } | { readonly ok: false; readonly resourceRoot: ResourceRootInfo; readonly reason: string }
+> {
+  const resourceRoot = await Wa2Native.getResourceRoot();
+  if (!resourceRoot.available || !resourceRoot.baseUrl) {
+    return {
+      ok: false,
+      resourceRoot,
+      reason: `No native resource root available (source=${resourceRoot.source}, label=${resourceRoot.displayLabel ?? 'none'})`,
+    };
+  }
+  const { entries } = await Wa2Native.listResources();
+  const files = entries.filter((e) => !e.isDirectory && e.size > 0);
+  const probe =
+    files.find((e) => e.lowerName === 'spike_sparse.bin') ??
+    files.find((e) => e.lowerName.endsWith('.pak')) ??
+    files[0];
+
+  if (!probe) {
+    return {
+      ok: false,
+      resourceRoot,
+      reason: `No probe file (spike_sparse.bin or *.pak) in ${resourceRoot.displayLabel ?? resourceRoot.source}`,
+    };
+  }
+
+  const base = resourceRoot.baseUrl.endsWith('/') ? resourceRoot.baseUrl : `${resourceRoot.baseUrl}/`;
+  return {
+    ok: true,
+    target: {
+      resourceRoot,
+      probeName: probe.name,
+      probeSize: probe.size,
+      probeUrl: `${base}${encodeRelPath(probe.name)}`,
+    },
+  };
+}
+
+/**
+ * Gating `range_fetch` spike using the unified main-thread I/O proxy architecture:
+ * 1. Main thread reads the last 16 bytes (`HTTP 206` Range fetch on native, `File.slice`/`Blob.slice` on web).
+ * 2. Main thread transfers the `ArrayBuffer` zero-copy to the ES module Worker (`postMessage(..., [buf])`).
+ * 3. Worker verifies the exact 16 bytes (sentinel for `spike_sparse.bin` / virtual blob, or echoed hex + EOF cross-check for `.pak`).
+ *
+ * Also returns the non-gating informational `worker_direct_fetch` row showing direct-from-Worker behavior.
+ */
+export async function runRangeFetchSpikes(
   webFile: File | null = null,
-): Promise<{ result: SpikeCheckResult; resourceRoot: ResourceRootInfo | null }> {
+): Promise<{
+  readonly gatingResult: SpikeCheckResult;
+  readonly directInfoResult: SpikeCheckResult;
+  readonly resourceRoot: ResourceRootInfo | null;
+}> {
   const t0 = performance.now();
   const native = isNativePlatform();
   let resourceRoot: ResourceRootInfo | null = null;
-
   let worker: Worker | null = null;
+
   try {
     if (typeof Worker === 'undefined') {
       throw new Error('Worker is unavailable in this environment');
     }
     worker = createSpikeWorker();
     const w = worker;
-    if (native) {
-      resourceRoot = await Wa2Native.getResourceRoot();
-      if (!resourceRoot.available || !resourceRoot.baseUrl) {
-        return {
-          resourceRoot,
-          result: {
-            id: 'range_fetch',
-            label: 'Worker Range Fetch',
-            status: 'FAIL',
-            durationMs: Math.round(performance.now() - t0),
-            detail: `No native resource root available (source=${resourceRoot.source}, label=${resourceRoot.displayLabel ?? 'none'})`,
-          },
-        };
-      }
-      const { entries } = await Wa2Native.listResources();
-      const files = entries.filter((e) => !e.isDirectory && e.size > 0);
-      const probe =
-        files.find((e) => e.lowerName === 'spike_sparse.bin') ??
-        files.find((e) => e.lowerName.endsWith('.pak')) ??
-        files[0];
 
-      if (!probe) {
-        return {
-          resourceRoot,
-          result: {
-            id: 'range_fetch',
-            label: 'Worker Range Fetch',
-            status: 'FAIL',
-            durationMs: Math.round(performance.now() - t0),
-            detail: `No probe file (spike_sparse.bin or *.pak) in ${resourceRoot.displayLabel ?? resourceRoot.source}`,
-          },
-        };
-      }
-
-      const base = resourceRoot.baseUrl.endsWith('/') ? resourceRoot.baseUrl : `${resourceRoot.baseUrl}/`;
-      const probeUrl = `${base}${encodeRelPath(probe.name)}`;
-
-      const res = await withTimeout(
-        new Promise<{ ok: boolean; detail: string }>((resolve, reject) => {
-          w.onmessage = (ev: MessageEvent) => {
-            const d = ev.data as { type?: string; ok?: boolean; detail?: string; message?: string };
-            if (d?.type === 'rangeResult') {
-              resolve({ ok: Boolean(d.ok), detail: String(d.detail ?? '') });
-            } else {
-              reject(new Error(d?.message ?? 'Unexpected worker response'));
-            }
-          };
-          w.onerror = (err) => reject(new Error(err.message || 'Worker error'));
-          w.postMessage({ type: 'rangeFetchUrl', url: probeUrl, fileSize: probe.size });
-        }),
-        10_000,
-        'range_fetch',
-      );
-
-      return {
-        resourceRoot,
-        result: {
-          id: 'range_fetch',
-          label: 'Worker Range Fetch',
-          status: res.ok ? 'PASS' : 'FAIL',
-          durationMs: Math.round(performance.now() - t0),
-          detail: `${probe.name} (${resourceRoot.source}) · ${res.detail}`,
-        },
-      };
-    }
-
-    // Web path: selected File or deterministic virtual Blob read via Blob.slice inside Worker.
-    let blob: Blob;
     let fileName: string;
-    let expectedTailHex: string | undefined;
-    if (webFile) {
-      blob = webFile;
-      fileName = webFile.name;
+    let fileSize: number;
+    let start: number;
+    let end: number;
+    let buffer: ArrayBuffer;
+    let expectedHex: string | undefined;
+    let expectedLastByte: number | undefined;
+    let transportSummary: string;
+    let directRequest: { readonly type: 'directFetchUrl'; readonly url: string; readonly fileSize: number } | { readonly type: 'directReadBlob'; readonly blob: Blob; readonly fileName: string };
+
+    if (native) {
+      const resolved = await resolveNativeProbeTarget();
+      resourceRoot = resolved.ok ? resolved.target.resourceRoot : resolved.resourceRoot;
+      if (!resolved.ok) {
+        const failRes: SpikeCheckResult = {
+          id: 'range_fetch',
+          label: 'Main-Thread Range Proxy → Worker',
+          status: 'FAIL',
+          gating: true,
+          durationMs: Math.round(performance.now() - t0),
+          detail: resolved.reason,
+        };
+        const infoRes: SpikeCheckResult = {
+          id: 'worker_direct_fetch',
+          label: 'Worker Direct Fetch (Info)',
+          status: 'INFO',
+          gating: false,
+          durationMs: Math.round(performance.now() - t0),
+          detail: `Skipped: ${resolved.reason}`,
+        };
+        return { gatingResult: failRes, directInfoResult: infoRes, resourceRoot };
+      }
+
+      const { target } = resolved;
+      fileName = target.probeName;
+      fileSize = target.probeSize;
+      const len = Math.min(16, fileSize);
+      start = fileSize - len;
+      end = fileSize - 1;
+      const rangeHeader = `bytes=${start}-${end}`;
+
+      const res = await fetch(target.probeUrl, {
+        method: 'GET',
+        headers: { Range: rangeHeader },
+        cache: 'no-store',
+      });
+      const contentRange = res.headers.get('content-range') ?? '';
+      buffer = await res.arrayBuffer();
+
+      if (res.status !== 206) {
+        throw new Error(
+          `Main-thread fetch expected HTTP 206, got ${res.status} (Range: ${rangeHeader}, Content-Range: ${contentRange || 'missing'})`,
+        );
+      }
+      const expectedPrefix = `bytes ${start}-${end}/${fileSize}`;
+      if (!contentRange.toLowerCase().startsWith(expectedPrefix.toLowerCase())) {
+        throw new Error(`Content-Range mismatch: got "${contentRange}", expected "${expectedPrefix}"`);
+      }
+      if (buffer.byteLength !== len) {
+        throw new Error(`Byte count mismatch: got ${buffer.byteLength}, expected ${len}`);
+      }
+
+      // Main-thread 1-byte EOF cross-check.
+      const resLast = await fetch(target.probeUrl, {
+        method: 'GET',
+        headers: { Range: `bytes=${end}-${end}` },
+        cache: 'no-store',
+      });
+      const lastBuf = new Uint8Array(await resLast.arrayBuffer());
+      if (resLast.status !== 206 || lastBuf.byteLength !== 1) {
+        throw new Error(`EOF 1-byte cross-check failed (status=${resLast.status}, len=${lastBuf.byteLength})`);
+      }
+      expectedLastByte = lastBuf[0];
+      if (fileName.toLowerCase() === 'spike_sparse.bin' && len === 16) {
+        expectedHex = SPIKE_SENTINEL_HEX;
+      }
+      transportSummary = `Main-thread HTTP 206 (${target.resourceRoot.source})`;
+      directRequest = { type: 'directFetchUrl', url: target.probeUrl, fileSize };
     } else {
-      const prefix = new Uint8Array(64 * 1024);
-      blob = new Blob([prefix, VIRTUAL_TAIL], { type: 'application/octet-stream' });
-      fileName = 'virtual_spike.bin';
-      expectedTailHex = VIRTUAL_TAIL_HEX;
+      let blob: Blob;
+      if (webFile) {
+        blob = webFile;
+        fileName = webFile.name;
+      } else {
+        const prefix = new Uint8Array(64 * 1024);
+        blob = new Blob([prefix, SPIKE_SENTINEL_BYTES], { type: 'application/octet-stream' });
+        fileName = 'virtual_spike.bin';
+        expectedHex = SPIKE_SENTINEL_HEX;
+      }
+      fileSize = blob.size;
+      if (fileSize <= 0) {
+        throw new Error(`Empty blob: ${fileName}`);
+      }
+      const len = Math.min(16, fileSize);
+      start = fileSize - len;
+      end = fileSize - 1;
+      buffer = await blob.slice(start, end + 1).arrayBuffer();
+      const lastBuf = new Uint8Array(await blob.slice(end, end + 1).arrayBuffer());
+      expectedLastByte = lastBuf[0];
+      transportSummary = webFile ? 'Main-thread File.slice' : 'Main-thread Blob.slice';
+      directRequest = { type: 'directReadBlob', blob, fileName };
     }
 
-    const res = await withTimeout(
+    // Transfer ArrayBuffer zero-copy to Worker and verify bytes inside Worker.
+    const verifyRes = await withTimeout(
       new Promise<{ ok: boolean; detail: string }>((resolve, reject) => {
         w.onmessage = (ev: MessageEvent) => {
           const d = ev.data as { type?: string; ok?: boolean; detail?: string; message?: string };
-          if (d?.type === 'rangeResult') {
+          if (d?.type === 'verifyResult') {
             resolve({ ok: Boolean(d.ok), detail: String(d.detail ?? '') });
           } else {
-            reject(new Error(d?.message ?? 'Unexpected worker response'));
+            reject(new Error(d?.message ?? 'Unexpected worker verify response'));
           }
         };
         w.onerror = (err) => reject(new Error(err.message || 'Worker error'));
-        w.postMessage(
-          expectedTailHex
-            ? { type: 'rangeReadBlob', blob, fileName, expectedTailHex }
-            : { type: 'rangeReadBlob', blob, fileName },
-        );
+        const payload: Record<string, unknown> = {
+          type: 'verifyRangeChunk',
+          fileName,
+          start,
+          end,
+          fileSize,
+          buffer,
+        };
+        if (expectedHex !== undefined) payload.expectedHex = expectedHex;
+        if (expectedLastByte !== undefined) payload.expectedLastByte = expectedLastByte;
+        w.postMessage(payload, [buffer]);
       }),
       8000,
-      'range_fetch',
+      'range_fetch_verify',
     );
 
-    return {
-      resourceRoot: null,
-      result: {
-        id: 'range_fetch',
-        label: 'Worker Range Fetch',
-        status: res.ok ? 'PASS' : 'FAIL',
-        durationMs: Math.round(performance.now() - t0),
-        detail: res.detail,
-      },
+    const transferredZeroCopy = buffer.byteLength === 0;
+    const gatingResult: SpikeCheckResult = {
+      id: 'range_fetch',
+      label: 'Main-Thread Range Proxy → Worker',
+      status: verifyRes.ok && transferredZeroCopy ? 'PASS' : 'FAIL',
+      gating: true,
+      durationMs: Math.round(performance.now() - t0),
+      detail: `${transportSummary} → transfer(0-copy=${transferredZeroCopy ? 'yes' : 'no'}) · ${fileName} · ${verifyRes.detail}`,
     };
+
+    // Informational, non-gating direct-from-Worker probe.
+    const tDirect = performance.now();
+    let directDetail: string;
+    try {
+      directDetail = await withTimeout(
+        new Promise<string>((resolve, reject) => {
+          w.onmessage = (ev: MessageEvent) => {
+            const d = ev.data as { type?: string; detail?: string; message?: string };
+            if (d?.type === 'directResult') {
+              resolve(String(d.detail ?? ''));
+            } else {
+              reject(new Error(d?.message ?? 'Unexpected direct probe response'));
+            }
+          };
+          w.onerror = (err) => reject(new Error(err.message || 'Worker error'));
+          w.postMessage(directRequest);
+        }),
+        6000,
+        'worker_direct_fetch',
+      );
+    } catch (err) {
+      directDetail = `Direct probe error (${err instanceof Error ? err.message : String(err)}) [non-gating]`;
+    }
+
+    const directInfoResult: SpikeCheckResult = {
+      id: 'worker_direct_fetch',
+      label: 'Worker Direct Fetch (Info)',
+      status: 'INFO',
+      gating: false,
+      durationMs: Math.round(performance.now() - tDirect),
+      detail: directDetail,
+    };
+
+    return { gatingResult, directInfoResult, resourceRoot };
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
     return {
       resourceRoot,
-      result: {
+      gatingResult: {
         id: 'range_fetch',
-        label: 'Worker Range Fetch',
+        label: 'Main-Thread Range Proxy → Worker',
         status: 'FAIL',
+        gating: true,
         durationMs: Math.round(performance.now() - t0),
-        detail: err instanceof Error ? err.message : String(err),
+        detail: msg,
+      },
+      directInfoResult: {
+        id: 'worker_direct_fetch',
+        label: 'Worker Direct Fetch (Info)',
+        status: 'INFO',
+        gating: false,
+        durationMs: Math.round(performance.now() - t0),
+        detail: `Not run (${msg}) [non-gating]`,
       },
     };
   } finally {
@@ -293,6 +438,7 @@ export async function runAudioWorkletSpike(): Promise<SpikeCheckResult> {
       id: 'audio_worklet',
       label: 'AudioWorklet',
       status: 'PASS',
+      gating: true,
       durationMs: elapsed,
       detail: `mode=${loadMode}${extra} · ${samples.length} frames @ ${rendered.sampleRate} Hz · peak=${maxAbs.toFixed(3)}`,
     };
@@ -301,6 +447,7 @@ export async function runAudioWorkletSpike(): Promise<SpikeCheckResult> {
       id: 'audio_worklet',
       label: 'AudioWorklet',
       status: 'FAIL',
+      gating: true,
       durationMs: Math.round(performance.now() - t0),
       detail: err instanceof Error ? err.message : String(err),
     };
@@ -375,7 +522,6 @@ export function runWebGl2LutSpike(targetCanvas: HTMLCanvasElement | null): Spike
       throw new Error(gl.getProgramInfoLog(prog) ?? 'Program link failed');
     }
 
-    // Premultiplied 4x4 RGBA texture: straight (160, 96, 48) with alpha=255 -> premul (160, 96, 48, 255).
     const srcPixels = new Uint8Array(4 * 4 * 4);
     for (let i = 0; i < 16; i++) {
       srcPixels[i * 4 + 0] = 160;
@@ -384,7 +530,6 @@ export function runWebGl2LutSpike(targetCanvas: HTMLCanvasElement | null): Spike
       srcPixels[i * 4 + 3] = 255;
     }
 
-    // 256x1 AMP-style LUT strip: R=+40, G=+60, B=+80 -> expected output ~(200, 156, 128, 255).
     const lutPixels = new Uint8Array(256 * 4);
     for (let i = 0; i < 256; i++) {
       lutPixels[i * 4 + 0] = Math.min(255, i + 40);
@@ -456,6 +601,7 @@ export function runWebGl2LutSpike(targetCanvas: HTMLCanvasElement | null): Spike
       id: 'webgl2_lut',
       label: 'WebGL2 + 256×1 LUT',
       status: 'PASS',
+      gating: true,
       durationMs: Math.round(performance.now() - t0),
       detail: `readPixels=rgba(${r},${g},${b},${a}) · ${renderer}`,
     };
@@ -464,6 +610,7 @@ export function runWebGl2LutSpike(targetCanvas: HTMLCanvasElement | null): Spike
       id: 'webgl2_lut',
       label: 'WebGL2 + 256×1 LUT',
       status: 'FAIL',
+      gating: true,
       durationMs: Math.round(performance.now() - t0),
       detail: err instanceof Error ? err.message : String(err),
     };

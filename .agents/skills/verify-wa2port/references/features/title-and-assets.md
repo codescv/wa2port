@@ -16,3 +16,5 @@ watches:
 - `data-testid="spike-row-range_fetch"`
 - `data-testid="spike-row-audio_worklet"`
 - `data-testid="spike-row-webgl2_lut"`
+- `data-testid="spike-row-worker_direct_fetch"` (non-gating informational row)
+- `window.__wa2SpikeRerun()` — deterministic re-run hook for automated native/web spike verification

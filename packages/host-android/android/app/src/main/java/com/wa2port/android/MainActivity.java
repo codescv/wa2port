@@ -304,7 +304,7 @@ public class MainActivity extends BridgeActivity {
         WebView webView = getBridge().getWebView();
         String js = String.format(
             Locale.US,
-            "(function(){var r=document.documentElement.style;"
+            "(function(){var d=document.documentElement;if(!d||!d.style)return;var r=d.style;"
                 + "r.setProperty('--wa2-safe-top','%.2fpx');"
                 + "r.setProperty('--wa2-safe-right','%.2fpx');"
                 + "r.setProperty('--wa2-safe-bottom','%.2fpx');"

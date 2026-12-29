@@ -14,5 +14,7 @@ describe('@wa2port/host-android config', () => {
     expect(ota.publicKeySpkiBase64).toBe(
       'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5AM9gsz5yQJJhCYNXrglKKusZ/6puH+Kz+h02u4Ir6N/9SZWzjWLcDLIbQWaZvimVNYvHmCdS+SjgMfyJBemtw==',
     );
+    const webMain = readFileSync(resolve(import.meta.dirname, '../web/main.tsx'), 'utf8');
+    expect(webMain).not.toContain('serviceWorker');
   });
 });
