@@ -26,6 +26,7 @@ const post = (msg: MovieWorkerMessage, transfer?: Transferable[]): void => {
   if (
     (msg.type === 'videoFrame' ||
       msg.type === 'audioChunk' ||
+      msg.type === 'audioPulled' ||
       msg.type === 'eof' ||
       msg.type === 'error') &&
     msg.sessionId !== undefined &&
@@ -89,9 +90,18 @@ self.onmessage = (ev: MessageEvent<ExtendedMovieWorkerCommand>): void => {
         case 'pull':
           await runtime.pull(cmd.targetPtsMs, cmd.skipToNextKeyframe);
           break;
-        case 'pullAudio':
-          await runtime.pullAudio(cmd.targetPtsMs);
+        case 'pullAudio': {
+          const res = await runtime.pullAudio(cmd.targetPtsMs);
+          if (cmdGen === generation && cmdSessionId !== null) {
+            post({
+              type: 'audioPulled',
+              sessionId: cmdSessionId,
+              produced: res.produced,
+              paused: res.paused,
+            });
+          }
           break;
+        }
         case 'benchmark':
           await runtime.benchmark(cmd.path, cmd.fileSize, cmd.maxFrames);
           break;

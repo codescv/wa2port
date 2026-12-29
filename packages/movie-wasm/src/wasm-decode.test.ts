@@ -16,11 +16,13 @@ import {
 } from './movie-benchmark.js';
 import {
   AUDIO_READAHEAD_MS,
-  MAX_VIDEO_QUEUE_PACKETS,
+  MAX_VIDEO_QUEUE_BYTES,
+  MAX_VIDEO_QUEUE_SPAN_MS,
   MovieRuntime,
   VIDEO_CATCHUP_LAG_MS,
   VIDEO_DECODE_DISCARD_LAG_MS,
   VIDEO_KEYFRAME_SKIP_MIN_FRAMES,
+  selectMoviePullAction,
 } from './movie-runtime.js';
 import {
   type Wa2MovieEmscriptenModule,
@@ -474,12 +476,12 @@ describe('wa2movie.wasm & benchmark helpers (unit)', () => {
     expect(slowBench.recommendSd).toBe(true);
     runtime.close();
 
-    // 5. M6: bounded videoQueue when audio fails (sr < 0) or ends early with 150 video packets.
+    // 5. M6: bounded videoQueue (byte cap + span cap) when audio fails (sr < 0) or ends early.
     const manyVideo: Array<{ kind: 'v' | 'a'; pts: number; key: boolean }> = [
       { kind: 'a', pts: 0, key: true },
     ];
-    for (let i = 0; i < 150; i++) {
-      manyVideo.push({ kind: 'v', pts: i * 10, key: i === 0 });
+    for (let i = 0; i < 400; i++) {
+      manyVideo.push({ kind: 'v', pts: i * 33, key: i === 0 });
     }
     const manyFile = buildAvAsf(manyVideo);
     const failMock = makeMockMod({ failAudio: true });
@@ -489,10 +491,32 @@ describe('wa2movie.wasm & benchmark helpers (unit)', () => {
       emit: () => {},
     });
     await boundedRt.open(99, 'many.pak', manyFile.length);
-    await boundedRt.pullAudio(10_000);
-    expect(boundedRt.peakVideoQueueLength).toBeLessThanOrEqual(MAX_VIDEO_QUEUE_PACKETS);
-    expect(boundedRt.videoQueueLength).toBeLessThanOrEqual(MAX_VIDEO_QUEUE_PACKETS);
+    const pauseRes = await boundedRt.pullAudio(20_000);
+    expect(pauseRes).toEqual({ produced: 0, paused: true });
+    // Span cap (6000 ms) stopped demuxing well before all 400 packets (13.2 s).
+    expect(boundedRt.peakVideoQueueLength).toBeLessThan(200);
+    expect(boundedRt.peakVideoQueueBytes).toBeLessThanOrEqual(MAX_VIDEO_QUEUE_BYTES);
+    expect(boundedRt.videoQueueBytes).toBe(boundedRt.videoQueueLength); // 1-byte synthetic payloads
+    expect(MAX_VIDEO_QUEUE_BYTES).toBe(16 * 1024 * 1024);
+    expect(MAX_VIDEO_QUEUE_SPAN_MS).toBe(6000);
     boundedRt.close();
+    expect(boundedRt.videoQueueBytes).toBe(0);
+
+    // 5b. Explicit byte-cap enforcement and stalled->video recovery on pullAudio.
+    const tinyCapRt = new MovieRuntime({
+      loadModule: async () => makeMockMod().mod,
+      createReader: () => ({ size: file.length, read: async (o, l) => file.slice(o, o + l) }),
+      emit: () => {},
+      maxVideoQueueBytes: 4,
+      maxVideoQueueSpanMs: 60_000,
+    });
+    await tinyCapRt.open(100, 'tinycap.pak', file.length);
+    const r1 = await tinyCapRt.pullAudio(10_000);
+    expect(r1.paused).toBe(true);
+    expect(tinyCapRt.peakVideoQueueBytes).toBeLessThanOrEqual(4);
+    const r2 = await tinyCapRt.pullAudio(10_000);
+    expect(r2).toEqual({ produced: 0, paused: true });
+    tinyCapRt.close();
 
     // 6. m3: closing mid-pull suppresses stale videoFrame/audioChunk/eof emissions.
     const waiters: Array<() => void> = [];
@@ -531,6 +555,132 @@ describe('wa2movie.wasm & benchmark helpers (unit)', () => {
     while (waiters.length > 0) waiters.shift()!();
     await pullPromise;
     expect(delayedMsgs.length).toBe(afterClose);
+
+    // 7. Round 3 regression: audio packets lag video by 2.5 s in file order; drive with the
+    //    exact controller scheduling policy (`selectMoviePullAction`) against a simulated clock.
+    const interleaveSpecs: Array<{ kind: 'v' | 'a'; pts: number; key: boolean }> = [];
+    const totalDurMs = 8000;
+    const interleaveLagMs = 2500;
+    let nextAudioEmitMs = 0;
+    for (let vt = 0; vt <= totalDurMs; vt += 33) {
+      interleaveSpecs.push({ kind: 'v', pts: vt, key: vt % 1000 < 33 });
+      while (nextAudioEmitMs <= vt - interleaveLagMs && nextAudioEmitMs <= totalDurMs) {
+        interleaveSpecs.push({ kind: 'a', pts: nextAudioEmitMs, key: true });
+        nextAudioEmitMs += 200;
+      }
+    }
+    while (nextAudioEmitMs <= totalDurMs - 1000) {
+      // End audio 1 s before video to also verify no pullAudio livelock after audioDrained!
+      interleaveSpecs.push({ kind: 'a', pts: nextAudioEmitMs, key: true });
+      nextAudioEmitMs += 200;
+    }
+    const interleaveFile = buildAvAsf(interleaveSpecs);
+    const interleaveMock = makeMockMod();
+    // Each audio packet yields 200 ms of PCM (9600 samples @ 48 kHz).
+    const ilMod = interleaveMock.mod as unknown as {
+      _audio_nb_samples: () => number;
+      _audio_copy_interleaved_f32: (_h: number, _d: number, max: number) => number;
+      _malloc: (n: number) => number;
+      HEAPU8: Uint8Array;
+      HEAPF32: Float32Array;
+    };
+    const bigHeap = new Uint8Array(256 * 1024);
+    ilMod.HEAPU8 = bigHeap;
+    ilMod.HEAPF32 = new Float32Array(bigHeap.buffer);
+    let ilPtr = 64;
+    ilMod._malloc = (n: number) => {
+      const p = ilPtr;
+      ilPtr += (n + 7) & ~7;
+      if (ilPtr > bigHeap.length - 81920) ilPtr = 64;
+      return p;
+    };
+    ilMod._audio_nb_samples = () => 9600;
+    ilMod._audio_copy_interleaved_f32 = () => 9600;
+
+    let ilFramesRendered = 0;
+    let ilLastPtsMs = 0;
+    let ilAudioOriginSec: number | null = null;
+    let ilNextAudioEndSec = 0;
+    let ilLastAudioEndPtsMs = -Infinity;
+    let ilClockStarted = false;
+    let ilClockMs = 0;
+    let ilEof = false;
+    let ilStalled = false;
+    let ilMinAudioLeadMs = Infinity;
+    let ilConsecutivePullAudio = 0;
+    const ilVideoQueue: Array<{ ptsMs: number }> = [];
+
+    const ilRt = new MovieRuntime({
+      loadModule: async () => interleaveMock.mod,
+      createReader: () => ({
+        size: interleaveFile.length,
+        read: async (o, l) => interleaveFile.slice(o, o + l),
+      }),
+      emit: (m) => {
+        if (m.type === 'audioChunk') {
+          const durSec = m.pcmInterleavedF32.length / (m.channels * m.sampleRate);
+          const nowSec = ilClockMs / 1000;
+          if (ilAudioOriginSec === null) {
+            ilAudioOriginSec = nowSec - m.ptsMs / 1000;
+            ilNextAudioEndSec = nowSec + durSec;
+          } else {
+            ilNextAudioEndSec = Math.max(nowSec, ilNextAudioEndSec) + durSec;
+          }
+          ilLastAudioEndPtsMs = Math.max(ilLastAudioEndPtsMs, m.ptsMs + durSec * 1000);
+        } else if (m.type === 'videoFrame') {
+          ilStalled = false;
+          if (!ilClockStarted) {
+            ilClockStarted = true;
+            ilFramesRendered++;
+            ilLastPtsMs = m.frame.ptsMs;
+          } else {
+            ilVideoQueue.push({ ptsMs: m.frame.ptsMs });
+          }
+        } else if (m.type === 'eof') {
+          ilEof = true;
+        }
+      },
+    });
+    await ilRt.open(101, 'interleave.pak', interleaveFile.length);
+    await ilRt.pull(0, false);
+    for (let step = 0; step < 5000 && !ilEof; step++) {
+      while (ilVideoQueue.length > 0 && ilVideoQueue[0]!.ptsMs <= ilClockMs + 16) {
+        ilLastPtsMs = ilVideoQueue.shift()!.ptsMs;
+        ilFramesRendered++;
+      }
+      if (ilAudioOriginSec !== null && ilClockMs <= totalDurMs - 1500) {
+        const leadMs = ilLastAudioEndPtsMs - ilClockMs;
+        if (leadMs < ilMinAudioLeadMs) ilMinAudioLeadMs = leadMs;
+      }
+      const tailPts = ilVideoQueue.length > 0 ? ilVideoQueue.at(-1)!.ptsMs : ilLastPtsMs;
+      const action = selectMoviePullAction({
+        framesRendered: ilFramesRendered,
+        hasAudio: true,
+        audioClockStarted: ilAudioOriginSec !== null,
+        audioHeadroomSec: ilAudioOriginSec !== null ? ilNextAudioEndSec - ilClockMs / 1000 : 0,
+        lastAudioPullStalled: ilStalled,
+        videoQueueLength: ilVideoQueue.length,
+        tailVideoPtsMs: tailPts,
+        clockMs: ilClockMs,
+      });
+      if (action.type === 'pullAudio') {
+        ilConsecutivePullAudio++;
+        expect(ilConsecutivePullAudio).toBeLessThanOrEqual(4);
+        const res = await ilRt.pullAudio(action.targetPtsMs);
+        if (res.produced === 0 || res.paused) ilStalled = true;
+        ilClockMs += 1;
+      } else if (action.type === 'pullVideo') {
+        ilConsecutivePullAudio = 0;
+        await ilRt.pull(action.targetPtsMs, false);
+        ilClockMs += 10;
+      } else {
+        ilClockMs += 16;
+      }
+    }
+    expect(ilEof).toBe(true);
+    expect(ilFramesRendered).toBeGreaterThan(200);
+    expect(ilMinAudioLeadMs).toBeGreaterThanOrEqual(500);
+    ilRt.close();
   });
 });
 
@@ -717,6 +867,167 @@ describe.skipIf(!RESOURCE_DIR || !existsSync(RESOURCE_DIR))(
         }
       },
       60_000,
+    );
+
+    it(
+      'streams entire IC/mv020.pak with controller policy at simulated 30 ms/frame decode cost without audio gaps > 250 ms',
+      async () => {
+        const root = RESOURCE_DIR!;
+        const abs = join(root, 'IC/mv020.pak');
+        const st = await stat(abs);
+        const mod = await getMovieModule();
+        const handle = openFileReader(abs, st.size);
+
+        let framesRendered = 0;
+        let lastPtsMs = 0;
+        let audioOriginSec: number | null = null;
+        let nextAudioEndSec = 0;
+        let audioChunks = 0;
+        let clockStarted = false;
+        let simCtxTimeSec = 0;
+        let eof = false;
+        let lastAudioPullStalled = false;
+        let maxAudioGapMs = 0;
+        let minAudioHeadroomMs = Infinity;
+        let pullAudioCalls = 0;
+        let pullAudioStalls = 0;
+        let pullVideoCalls = 0;
+        let videoFrameEmittedInPull = false;
+        const videoQueue: Array<{ ptsMs: number }> = [];
+
+        const recordAudioGap = () => {
+          if (audioOriginSec !== null && nextAudioEndSec > 0) {
+            const clockMs = (simCtxTimeSec - audioOriginSec) * 1000;
+            if (clockMs < 127_500) {
+              const headroomMs = (nextAudioEndSec - simCtxTimeSec) * 1000;
+              if (headroomMs < minAudioHeadroomMs) minAudioHeadroomMs = headroomMs;
+              if (headroomMs < 0 && -headroomMs > maxAudioGapMs) {
+                maxAudioGapMs = -headroomMs;
+              }
+            }
+          }
+        };
+
+        const runtime = new MovieRuntime({
+          loadModule: async () => mod,
+          createReader: () => handle.reader,
+          emit: (m) => {
+            if (m.type === 'audioChunk') {
+              const frames = Math.floor(m.pcmInterleavedF32.length / m.channels);
+              if (frames <= 0 || m.sampleRate <= 0) return;
+              audioChunks++;
+              const ptsSec = Math.max(0, m.ptsMs / 1000);
+              let startAt: number;
+              if (audioOriginSec === null) {
+                const lead = 0.06;
+                audioOriginSec = simCtxTimeSec + lead - ptsSec;
+                startAt = simCtxTimeSec + lead;
+              } else {
+                const expected = audioOriginSec + ptsSec;
+                if (
+                  Math.abs(expected - nextAudioEndSec) < 0.05 &&
+                  nextAudioEndSec >= simCtxTimeSec - 0.02
+                ) {
+                  startAt = Math.max(simCtxTimeSec + 0.005, nextAudioEndSec);
+                } else {
+                  startAt = Math.max(simCtxTimeSec + 0.01, expected);
+                }
+              }
+              if (nextAudioEndSec > 0 && startAt > nextAudioEndSec + 0.05) {
+                const gapMs = (startAt - nextAudioEndSec) * 1000;
+                if (gapMs > maxAudioGapMs) maxAudioGapMs = gapMs;
+              }
+              nextAudioEndSec = startAt + frames / m.sampleRate;
+            } else if (m.type === 'videoFrame') {
+              lastAudioPullStalled = false;
+              videoFrameEmittedInPull = true;
+              if (!clockStarted) {
+                clockStarted = true;
+                framesRendered++;
+                lastPtsMs = m.frame.ptsMs;
+              } else {
+                videoQueue.push({ ptsMs: m.frame.ptsMs });
+              }
+            } else if (m.type === 'eof') {
+              eof = true;
+            }
+          },
+        });
+
+        try {
+          await runtime.open(1, 'IC/mv020.pak', st.size);
+          await runtime.pull(0, false);
+          simCtxTimeSec += 0.03;
+
+          const maxSteps = 30_000;
+          let steps = 0;
+          while (!eof && steps < maxSteps) {
+            steps++;
+            recordAudioGap();
+            const clockMs =
+              audioOriginSec !== null
+                ? Math.max(0, (simCtxTimeSec - audioOriginSec) * 1000)
+                : simCtxTimeSec * 1000;
+
+            while (videoQueue.length > 0 && videoQueue[0]!.ptsMs <= clockMs + 16) {
+              lastPtsMs = videoQueue.shift()!.ptsMs;
+              framesRendered++;
+            }
+
+            const tailPts = videoQueue.length > 0 ? videoQueue.at(-1)!.ptsMs : lastPtsMs;
+            const action = selectMoviePullAction({
+              framesRendered,
+              hasAudio: true,
+              audioClockStarted: audioOriginSec !== null,
+              audioHeadroomSec: audioOriginSec !== null ? nextAudioEndSec - simCtxTimeSec : 0,
+              lastAudioPullStalled,
+              videoQueueLength: videoQueue.length,
+              tailVideoPtsMs: tailPts,
+              clockMs,
+            });
+
+            if (action.type === 'pullAudio') {
+              pullAudioCalls++;
+              const res = await runtime.pullAudio(action.targetPtsMs);
+              if (res.produced === 0 || res.paused) {
+                lastAudioPullStalled = true;
+                pullAudioStalls++;
+              }
+              simCtxTimeSec += 0.002; // ~2 ms WMAv2/demux cost
+            } else if (action.type === 'pullVideo') {
+              pullVideoCalls++;
+              const discardedBefore = runtime.discardedVideoFrames;
+              videoFrameEmittedInPull = false;
+              await runtime.pull(action.targetPtsMs, false);
+              const decodedCount =
+                (runtime.discardedVideoFrames - discardedBefore) + (videoFrameEmittedInPull ? 1 : 0);
+              simCtxTimeSec += Math.max(1, decodedCount) * 0.03; // simulated 30 ms/frame decode cost
+            } else {
+              simCtxTimeSec += 0.016; // wait one RAF tick
+            }
+          }
+
+          const peakBytes = runtime.peakVideoQueueBytes;
+          console.info(
+            `[mv020-sim] eof=${eof} framesRendered=${framesRendered} audioChunks=${audioChunks} ` +
+              `pullVideo=${pullVideoCalls} pullAudio=${pullAudioCalls} stalls=${pullAudioStalls} ` +
+              `discarded=${runtime.discardedVideoFrames} skipped=${runtime.skippedVideoPackets} ` +
+              `peakQueueBytes=${peakBytes} (${(peakBytes / (1024 * 1024)).toFixed(2)} MiB) ` +
+              `minAudioHeadroomMs=${minAudioHeadroomMs.toFixed(1)} ` +
+              `maxAudioGapMs=${maxAudioGapMs.toFixed(1)}`,
+          );
+
+          expect(eof).toBe(true);
+          expect(framesRendered).toBeGreaterThan(3000);
+          expect(audioChunks).toBeGreaterThan(300);
+          expect(peakBytes).toBeLessThanOrEqual(MAX_VIDEO_QUEUE_BYTES);
+          expect(maxAudioGapMs).toBeLessThanOrEqual(250);
+        } finally {
+          runtime.close();
+          await handle.close();
+        }
+      },
+      180_000,
     );
   },
 );

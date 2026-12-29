@@ -24,12 +24,89 @@ export const VIDEO_KEYFRAME_SKIP_MIN_FRAMES = 5;
 export const MAX_DISCARD_PER_PULL = 6;
 /** Audio read-ahead horizon (ms) kept ahead of target/emitted video PTS. */
 export const AUDIO_READAHEAD_MS = 1200;
-/** Hard cap on queued undemuxed-ahead video packets while draining audio. */
-export const MAX_VIDEO_QUEUE_PACKETS = 64;
-/** Soft PTS-span cap (ms) on queued video packets while draining audio. */
-export const MAX_VIDEO_QUEUE_SPAN_MS = 1500;
+/** Hard byte cap (16 MiB) on queued compressed video packets while draining audio. */
+export const MAX_VIDEO_QUEUE_BYTES = 16 * 1024 * 1024;
+/** Headroom reserved below `MAX_VIDEO_QUEUE_BYTES` so the next demuxed packet stays <= cap. */
+const VIDEO_QUEUE_BYTE_HEADROOM = 512 * 1024;
+/** PTS-span cap (ms) on queued compressed video packets while draining audio (> 3000 ms preroll + 1200 ms readahead). */
+export const MAX_VIDEO_QUEUE_SPAN_MS = 6000;
+/** Audio headroom threshold (s) below which the controller prefers `pullAudio` when unstalled. */
+export const AUDIO_PULL_HEADROOM_THRESHOLD_SEC = 0.8;
 
 const MAX_EMPTY_AUDIO_PACKETS_BEFORE_ADVANCE = 8;
+
+export interface PullAudioResult {
+  /** Number of non-empty `audioChunk` frames emitted during this pull. */
+  readonly produced: number;
+  /** True when draining stopped early because the compressed video queue hit its bound. */
+  readonly paused: boolean;
+}
+
+export interface MoviePullPolicyState {
+  readonly framesRendered: number;
+  readonly hasAudio: boolean;
+  readonly audioClockStarted: boolean;
+  readonly audioHeadroomSec: number;
+  readonly lastAudioPullStalled: boolean;
+  readonly videoQueueLength: number;
+  readonly tailVideoPtsMs: number;
+  readonly clockMs: number;
+}
+
+export type MoviePullAction =
+  | { readonly type: 'pullAudio'; readonly targetPtsMs: number }
+  | { readonly type: 'pullVideo'; readonly targetPtsMs: number }
+  | { readonly type: 'none' };
+
+/**
+ * Shared, livelock-free scheduling policy deciding whether to issue `pullAudio`,
+ * `pull` (video), or wait. Used by `MovieController.maybePullMore()` and tests.
+ *
+ * Livelock-freedom invariant:
+ *   1. Cold start (`framesRendered < 1 || (hasAudio && !audioClockStarted)`) always
+ *      pulls video (never `pullAudio`).
+ *   2. Once started, `pullAudio` is chosen only when `audioHeadroomSec < 0.8` AND
+ *      `!lastAudioPullStalled`.
+ *   3. If `audioPulled` reports `produced === 0 || paused`, the caller sets
+ *      `lastAudioPullStalled = true` and only clears it when a `videoFrame` arrives.
+ *      Thus consecutive `pullAudio` calls each strictly emit `>= 1` new audio chunk
+ *      (bounded by the finite stream and `AUDIO_READAHEAD_MS = 1.2 s >= 0.8 s`);
+ *      as soon as no progress can be made or the queue pauses, the next action
+ *      MUST be `pullVideo` (or `none` until a queued frame renders and frees space).
+ */
+export function selectMoviePullAction(state: MoviePullPolicyState): MoviePullAction {
+  const coldStart = state.framesRendered < 1 || (state.hasAudio && !state.audioClockStarted);
+  const canPreferAudio =
+    !coldStart &&
+    state.hasAudio &&
+    state.audioClockStarted &&
+    !state.lastAudioPullStalled &&
+    state.audioHeadroomSec < AUDIO_PULL_HEADROOM_THRESHOLD_SEC &&
+    state.videoQueueLength < 32;
+
+  if (canPreferAudio) {
+    return { type: 'pullAudio', targetPtsMs: Math.max(0, state.clockMs) };
+  }
+
+  const needVideo =
+    state.videoQueueLength < 4 &&
+    (state.videoQueueLength === 0 || state.tailVideoPtsMs < state.clockMs + 160);
+  const needVideoToUnblockAudio =
+    !coldStart &&
+    state.hasAudio &&
+    state.audioClockStarted &&
+    state.lastAudioPullStalled &&
+    state.audioHeadroomSec < AUDIO_PULL_HEADROOM_THRESHOLD_SEC &&
+    state.videoQueueLength < 8;
+
+  if (needVideo || needVideoToUnblockAudio) {
+    // Never report startup latency as video lag during the cold initial frames.
+    const pullTargetMs = state.framesRendered < 3 ? 0 : state.clockMs;
+    return { type: 'pullVideo', targetPtsMs: Math.max(0, pullTargetMs) };
+  }
+
+  return { type: 'none' };
+}
 
 export type MovieReaderFactory = (path: string, fileSize: number) => AsyncRangeReader;
 export type MovieModuleLoader = () => Promise<Wa2MovieEmscriptenModule>;
@@ -41,6 +118,7 @@ interface ActiveSession {
   video: WasmVideoDecoder;
   audio: WasmAudioDecoder | null;
   videoQueue: AsfPacket[];
+  videoQueueBytes: number;
   audioQueue: AsfPacket[];
   demuxEof: boolean;
   videoDrained: boolean;
@@ -52,6 +130,7 @@ interface ActiveSession {
   skippedVideoPackets: number;
   discardedVideoFrames: number;
   peakVideoQueueLength: number;
+  peakVideoQueueBytes: number;
   consecutiveEmptyAudioPackets: number;
 }
 
@@ -72,6 +151,8 @@ export class MovieRuntime {
   private readonly emit: MovieMessageEmitter;
   private readonly now: () => number;
   private readonly prefetchWindowBytes: number;
+  private readonly maxVideoQueueBytes: number;
+  private readonly maxVideoQueueSpanMs: number;
   private modulePromise: Promise<Wa2MovieEmscriptenModule> | null = null;
   private session: ActiveSession | null = null;
   private generation = 0;
@@ -82,12 +163,16 @@ export class MovieRuntime {
     emit: MovieMessageEmitter;
     now?: () => number;
     prefetchWindowBytes?: number;
+    maxVideoQueueBytes?: number;
+    maxVideoQueueSpanMs?: number;
   }) {
     this.loadModule = opts.loadModule;
     this.createReader = opts.createReader;
     this.emit = opts.emit;
     this.now = opts.now ?? (() => performance.now());
     this.prefetchWindowBytes = opts.prefetchWindowBytes ?? ASF_PREFETCH_WINDOW_BYTES;
+    this.maxVideoQueueBytes = opts.maxVideoQueueBytes ?? MAX_VIDEO_QUEUE_BYTES;
+    this.maxVideoQueueSpanMs = opts.maxVideoQueueSpanMs ?? MAX_VIDEO_QUEUE_SPAN_MS;
   }
 
   get skippedVideoPackets(): number {
@@ -104,6 +189,14 @@ export class MovieRuntime {
 
   get peakVideoQueueLength(): number {
     return this.session?.peakVideoQueueLength ?? 0;
+  }
+
+  get videoQueueBytes(): number {
+    return this.session?.videoQueueBytes ?? 0;
+  }
+
+  get peakVideoQueueBytes(): number {
+    return this.session?.peakVideoQueueBytes ?? 0;
   }
 
   get activeSessionId(): number | null {
@@ -160,6 +253,7 @@ export class MovieRuntime {
       video,
       audio,
       videoQueue: [],
+      videoQueueBytes: 0,
       audioQueue: [],
       demuxEof: false,
       videoDrained: false,
@@ -171,6 +265,7 @@ export class MovieRuntime {
       skippedVideoPackets: 0,
       discardedVideoFrames: 0,
       peakVideoQueueLength: 0,
+      peakVideoQueueBytes: 0,
       consecutiveEmptyAudioPackets: 0,
     };
 
@@ -188,11 +283,12 @@ export class MovieRuntime {
   }
 
   private isVideoQueueFull(s: ActiveSession): boolean {
+    const reserve = Math.min(VIDEO_QUEUE_BYTE_HEADROOM, Math.floor(this.maxVideoQueueBytes / 4));
+    if (s.videoQueueBytes >= this.maxVideoQueueBytes - reserve) return true;
     const len = s.videoQueue.length;
-    if (len >= MAX_VIDEO_QUEUE_PACKETS) return true;
     if (len >= 2) {
       const span = s.videoQueue[len - 1]!.ptsMs - s.videoQueue[0]!.ptsMs;
-      if (span >= MAX_VIDEO_QUEUE_SPAN_MS) return true;
+      if (span >= this.maxVideoQueueSpanMs) return true;
     }
     return false;
   }
@@ -200,9 +296,20 @@ export class MovieRuntime {
   private pushVideoPacket(s: ActiveSession, pkt: AsfPacket): void {
     if (s.videoDrained) return;
     s.videoQueue.push(pkt);
+    s.videoQueueBytes += pkt.data.byteLength;
     if (s.videoQueue.length > s.peakVideoQueueLength) {
       s.peakVideoQueueLength = s.videoQueue.length;
     }
+    if (s.videoQueueBytes > s.peakVideoQueueBytes) {
+      s.peakVideoQueueBytes = s.videoQueueBytes;
+    }
+  }
+
+  private shiftVideoPacket(s: ActiveSession): AsfPacket | null {
+    const pkt = s.videoQueue.shift();
+    if (!pkt) return null;
+    s.videoQueueBytes = Math.max(0, s.videoQueueBytes - pkt.data.byteLength);
+    return pkt;
   }
 
   private async demuxNextVideo(s: ActiveSession, gen: number): Promise<AsfPacket | null> {
@@ -220,7 +327,7 @@ export class MovieRuntime {
         s.audioQueue.push(pkt);
       }
     }
-    return s.videoQueue.shift()!;
+    return this.shiftVideoPacket(s);
   }
 
   /**
@@ -253,8 +360,8 @@ export class MovieRuntime {
     return s.audioQueue.shift()!;
   }
 
-  private emitAudioFrame(s: ActiveSession, gen: number, frame: DecodedAudioFrame): void {
-    if (frame.nbSamples <= 0 || !this.isCurrent(s, gen)) return;
+  private emitAudioFrame(s: ActiveSession, gen: number, frame: DecodedAudioFrame): boolean {
+    if (frame.nbSamples <= 0 || !this.isCurrent(s, gen)) return false;
     const durationMs = frame.sampleRate > 0 ? (frame.nbSamples * 1000) / frame.sampleRate : 0;
     s.lastAudioPtsMs = Math.max(s.lastAudioPtsMs, frame.ptsMs + durationMs);
     this.emit(
@@ -268,23 +375,23 @@ export class MovieRuntime {
       },
       [frame.interleavedF32.buffer],
     );
+    return true;
   }
 
-  private decodeAudioPacket(s: ActiveSession, gen: number, pkt: AsfPacket): void {
-    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) return;
+  private decodeAudioPacket(s: ActiveSession, gen: number, pkt: AsfPacket): number {
+    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) return 0;
     const sr = s.audio.send(pkt.data, pkt.ptsMs);
     if (sr < 0) {
       // Advance audio clock past failed packet so drainAudioAhead never loops indefinitely.
       s.lastAudioPtsMs = Math.max(s.lastAudioPtsMs, pkt.ptsMs);
       s.consecutiveEmptyAudioPackets = 0;
-      return;
+      return 0;
     }
     let produced = 0;
     let chunkPts = pkt.ptsMs;
     let decoded = s.audio.receiveInterleaved(chunkPts);
     while (decoded !== null) {
-      if (decoded.nbSamples > 0) produced++;
-      this.emitAudioFrame(s, gen, decoded);
+      if (this.emitAudioFrame(s, gen, decoded)) produced++;
       if (decoded.sampleRate > 0) {
         chunkPts = decoded.ptsMs + (decoded.nbSamples * 1000) / decoded.sampleRate;
       }
@@ -299,46 +406,52 @@ export class MovieRuntime {
         s.consecutiveEmptyAudioPackets = 0;
       }
     }
+    return produced;
   }
 
   /** Synchronously decodes and emits all audio packets already sitting in `s.audioQueue`. */
-  private drainQueuedAudio(s: ActiveSession, gen: number): void {
-    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) return;
+  private drainQueuedAudio(s: ActiveSession, gen: number): number {
+    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) return 0;
+    let produced = 0;
     let decoded = s.audio.receiveInterleaved(
       Number.isFinite(s.lastAudioPtsMs) ? s.lastAudioPtsMs : 0,
     );
     while (decoded !== null) {
-      this.emitAudioFrame(s, gen, decoded);
+      if (this.emitAudioFrame(s, gen, decoded)) produced++;
       decoded = s.audio.receiveInterleaved(
         Number.isFinite(s.lastAudioPtsMs) ? s.lastAudioPtsMs : 0,
       );
     }
     while (s.audioQueue.length > 0 && this.isCurrent(s, gen) && !s.audioDrained) {
       const pkt = s.audioQueue.shift()!;
-      this.decodeAudioPacket(s, gen, pkt);
+      produced += this.decodeAudioPacket(s, gen, pkt);
     }
+    return produced;
   }
 
   private async drainAudioAhead(
     s: ActiveSession,
     gen: number,
     horizonMs: number,
-  ): Promise<void> {
-    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) return;
+  ): Promise<PullAudioResult> {
+    if (!s.audio || s.audioDrained || !this.isCurrent(s, gen)) {
+      return { produced: 0, paused: false };
+    }
+    let produced = 0;
     while (s.lastAudioPtsMs < horizonMs && this.isCurrent(s, gen)) {
       // Drain any already-buffered WMAv2 superframes first.
       let decoded = s.audio.receiveInterleaved(
         Number.isFinite(s.lastAudioPtsMs) ? s.lastAudioPtsMs : 0,
       );
       if (decoded) {
-        this.emitAudioFrame(s, gen, decoded);
+        if (this.emitAudioFrame(s, gen, decoded)) produced++;
         continue;
       }
       const next = await this.demuxNextAudio(s, gen);
-      if (!this.isCurrent(s, gen)) return;
+      if (!this.isCurrent(s, gen)) return { produced, paused: false };
       if (next === 'paused') {
         // Video queue is full; wait for video consumption to advance before demuxing more.
-        return;
+        return { produced, paused: true };
       }
       if (next === 'eof') {
         s.audio.send(null, 0);
@@ -347,25 +460,27 @@ export class MovieRuntime {
             Number.isFinite(s.lastAudioPtsMs) ? s.lastAudioPtsMs : 0,
           )) !== null
         ) {
-          this.emitAudioFrame(s, gen, decoded);
+          if (this.emitAudioFrame(s, gen, decoded)) produced++;
         }
         s.audioDrained = true;
         s.lastAudioPtsMs = Infinity;
-        return;
+        return { produced, paused: false };
       }
-      this.decodeAudioPacket(s, gen, next);
+      produced += this.decodeAudioPacket(s, gen, next);
     }
+    return { produced, paused: false };
   }
 
   /**
    * Pumps audio independently of video decoding up to `targetPtsMs + AUDIO_READAHEAD_MS`.
    * Safe to invoke while the caller is waiting on a future video frame PTS.
+   * Returns `{ produced, paused }` so callers can detect stalled drains and pull video.
    */
-  async pullAudio(targetPtsMs: number): Promise<void> {
+  async pullAudio(targetPtsMs: number): Promise<PullAudioResult> {
     const s = this.session;
     const gen = this.generation;
-    if (!s || s.eofEmitted) return;
-    await this.drainAudioAhead(s, gen, targetPtsMs + AUDIO_READAHEAD_MS);
+    if (!s || s.eofEmitted) return { produced: 0, paused: false };
+    return this.drainAudioAhead(s, gen, targetPtsMs + AUDIO_READAHEAD_MS);
   }
 
   private emitVideoFrame(
@@ -506,6 +621,9 @@ export class MovieRuntime {
   close(): void {
     this.generation++;
     if (!this.session) return;
+    this.session.videoQueue.length = 0;
+    this.session.videoQueueBytes = 0;
+    this.session.audioQueue.length = 0;
     this.session.video.close();
     this.session.audio?.close();
     this.session = null;

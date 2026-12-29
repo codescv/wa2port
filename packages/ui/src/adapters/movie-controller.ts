@@ -1,5 +1,10 @@
 import type { Wa2Assets } from '@wa2port/engine';
-import type { MovieWorkerCommand, MovieWorkerMessage, Yuv420Frame } from '@wa2port/movie-wasm';
+import {
+  selectMoviePullAction,
+  type MovieWorkerCommand,
+  type MovieWorkerMessage,
+  type Yuv420Frame,
+} from '@wa2port/movie-wasm';
 import wa2MovieWasmUrl from '@wa2port/movie-wasm/dist/wa2movie.wasm?url';
 import type { MainThreadIoProxyServer, WorkerIoClientHandle } from '../io/io-proxy-server.js';
 import { isWorkerIoCancelRequest, isWorkerIoReadRequest, type WorkerIoMessageEndpoint } from '../io/protocol.js';
@@ -134,6 +139,7 @@ export class MovieController {
 
   private videoQueue: Yuv420Frame[] = [];
   private pullInflight = false;
+  private lastAudioPullStalled = false;
   private opened = false;
   private eof = false;
   private endSignaled = false;
@@ -194,6 +200,7 @@ export class MovieController {
     this.opened = false;
     this.eof = false;
     this.pullInflight = false;
+    this.lastAudioPullStalled = false;
     this.videoQueue = [];
     this.audioOriginCtxTime = null;
     this.nextAudioEndTime = 0;
@@ -294,15 +301,6 @@ export class MovieController {
       ) {
         return;
       }
-      if (
-        typeof raw === 'object' &&
-        raw !== null &&
-        'type' in raw &&
-        (raw as { type?: unknown }).type === 'audioPulled'
-      ) {
-        this.pullInflight = false;
-        return;
-      }
       const msg = raw as MovieWorkerMessage;
 
       switch (msg.type) {
@@ -335,8 +333,19 @@ export class MovieController {
           this.scheduleAudioChunk(msg.ptsMs, msg.sampleRate, msg.channels, msg.pcmInterleavedF32);
           return;
         }
+        case 'audioPulled': {
+          this.pullInflight = false;
+          // Mark stalled whenever pullAudio made no progress (paused, audioDrained, or horizon
+          // already reached) or hit the video queue bound, so we pull video next instead of spinning.
+          if (msg.produced === 0 || msg.paused) {
+            this.lastAudioPullStalled = true;
+          }
+          this.maybePullMore();
+          return;
+        }
         case 'videoFrame': {
           this.pullInflight = false;
+          this.lastAudioPullStalled = false;
           if (!this.clockStarted) {
             this.clockStarted = true;
             this.wallStartMs = performance.now() - Math.max(0, msg.frame.ptsMs);
@@ -522,28 +531,29 @@ export class MovieController {
     if (this.stopped || !this.opened || this.eof || this.pullInflight) return;
     const clockMs = this.getClockMs();
     const hasAudio = this.stats.sampleRate > 0 && this.stats.channels > 0;
-    const audioHeadroomSec =
-      hasAudio && this.audioCtx && this.audioOriginCtxTime !== null
-        ? this.nextAudioEndTime - this.audioCtx.currentTime
-        : hasAudio
-          ? 0
-          : Infinity;
-    // Prioritize audio headroom over video so high-motion frames (>33 ms decode) never starve audio.
-    const needAudio = hasAudio && audioHeadroomSec < 1.0 && this.videoQueue.length < 32;
-    if (needAudio && this.stats.framesRendered >= 1) {
-      this.requestAudioPull(Math.max(0, clockMs + 1200));
-      return;
-    }
-
+    const audioClockStarted = hasAudio && this.audioCtx !== null && this.audioOriginCtxTime !== null;
+    const audioHeadroomSec = audioClockStarted
+      ? this.nextAudioEndTime - this.audioCtx!.currentTime
+      : hasAudio
+        ? 0
+        : Infinity;
     const tailPts =
       this.videoQueue.length > 0 ? this.videoQueue[this.videoQueue.length - 1]!.ptsMs : this.stats.lastPtsMs;
-    const needVideo =
-      this.videoQueue.length < 4 && (this.videoQueue.length === 0 || tailPts < clockMs + 160);
 
-    if (needVideo) {
-      // Never report startup latency as video lag during the cold initial frames.
-      const pullTargetMs = this.stats.framesRendered < 3 ? 0 : clockMs;
-      this.requestNextPull(Math.max(0, pullTargetMs));
+    const action = selectMoviePullAction({
+      framesRendered: this.stats.framesRendered,
+      hasAudio,
+      audioClockStarted,
+      audioHeadroomSec,
+      lastAudioPullStalled: this.lastAudioPullStalled,
+      videoQueueLength: this.videoQueue.length,
+      tailVideoPtsMs: tailPts,
+      clockMs,
+    });
+    if (action.type === 'pullAudio') {
+      this.requestAudioPull(action.targetPtsMs);
+    } else if (action.type === 'pullVideo') {
+      this.requestNextPull(action.targetPtsMs);
     }
   }
 
@@ -632,5 +642,6 @@ export class MovieController {
     }
     this.videoQueue = [];
     this.pullInflight = false;
+    this.lastAudioPullStalled = false;
   }
 }

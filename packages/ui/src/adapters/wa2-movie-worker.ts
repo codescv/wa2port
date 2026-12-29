@@ -26,10 +26,6 @@ let wasmInitPromise: Promise<void> | null = null;
 let activeSessionId = 0;
 let inBenchmark = false;
 
-interface PullAudioCapableRuntime {
-  pullAudio?: (targetPtsMs: number) => Promise<void>;
-}
-
 const post = (msg: MovieWorkerMessage, transfer?: Transferable[]): void => {
   // Always let I/O proxy requests and benchmark results pass immediately.
   if (msg.type === 'read' || msg.type === 'benchmarkResult') {
@@ -121,14 +117,14 @@ self.onmessage = (
       if (rawType === 'pullAudio') {
         const rawTarget = (raw as { targetPtsMs?: unknown }).targetPtsMs;
         const targetPtsMs = typeof rawTarget === 'number' ? rawTarget : 0;
-        const maybeAudio = runtime as unknown as PullAudioCapableRuntime;
-        if (typeof maybeAudio.pullAudio === 'function') {
-          await maybeAudio.pullAudio(targetPtsMs);
-          if (cmdSession === activeSessionId && activeSessionId !== 0) {
-            self.postMessage({ type: 'audioPulled', sessionId: activeSessionId });
-          }
-        } else {
-          await runtime.pull(targetPtsMs, false);
+        const res = await runtime.pullAudio(targetPtsMs);
+        if (cmdSession === activeSessionId && activeSessionId !== 0) {
+          post({
+            type: 'audioPulled',
+            sessionId: activeSessionId,
+            produced: res.produced,
+            paused: res.paused,
+          });
         }
         return;
       }
