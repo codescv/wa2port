@@ -318,6 +318,65 @@ textarea {
   padding: 6px 0;
 }
 
+.wa2-option-row--stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.wa2-font-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--wa2-accent-dim);
+  background: rgba(16, 26, 48, 0.55);
+  overflow: hidden;
+}
+
+.wa2-font-preset-item {
+  appearance: none;
+  border: none;
+  border-right: 1px solid rgba(74, 106, 153, 0.28);
+  background: transparent;
+  color: var(--wa2-text);
+  min-height: 44px;
+  min-width: 0;
+  padding: 5px 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  cursor: pointer;
+}
+
+.wa2-font-preset-item:last-child {
+  border-right: none;
+}
+
+.wa2-font-preset-item--active {
+  background: var(--wa2-accent);
+  color: var(--wa2-night);
+}
+
+.wa2-font-preset-name {
+  font-size: 0.72rem;
+  line-height: 1.15;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.wa2-font-preset-pct {
+  font-size: 0.76rem;
+  line-height: 1.15;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
 .wa2-option-label {
   font-size: 0.88rem;
   color: var(--wa2-text);
@@ -1512,13 +1571,24 @@ textarea {
 }
 
 .wa2-movie-frame {
+  position: relative;
   width: min(100vw, calc(100dvh * 16 / 9));
   aspect-ratio: 16 / 9;
-  background: linear-gradient(135deg, #0d1629, #05070d);
+  background: #000;
   border: 1px solid rgba(159, 198, 255, 0.16);
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
+}
+
+.wa2-movie-canvas,
+.wa2-movie-video {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: contain;
+  background: #000;
 }
 
 .wa2-movie-placeholder {

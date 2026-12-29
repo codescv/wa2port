@@ -1,7 +1,14 @@
 import { useEffect, useMemo } from 'react';
-import type { SettingsV2 } from '@wa2port/platform';
+import type { ResourceSource } from '@wa2port/engine';
+import {
+  createPlatformServices,
+  getPlatformServices,
+  type SettingsV2,
+} from '@wa2port/platform';
 import './Theme.css';
 import { createMockUiRuntime } from '../adapters/mock-runtime.js';
+import type { MoviePlaybackStats } from '../adapters/movie-controller.js';
+import { createRealUiRuntime } from '../adapters/real-runtime.js';
 import type { Wa2UiRuntime } from '../adapters/types.js';
 import { AiBreakdownOverlay } from '../features/ai/AiBreakdownOverlay.js';
 import { AssetSetupScreen } from '../features/assets/AssetSetupScreen.js';
@@ -20,9 +27,30 @@ import { createWa2AppStore, type ScreenRoute, type Wa2AppState } from '../store/
 import type { UseBoundStore } from '../store/create-store.js';
 import { Wa2AppProvider, useAppStore, useAppStoreApi, type ViewportInfo } from './AppContext.js';
 
+export interface Wa2RuntimeDebugBridge {
+  mountResourceSource(source: ResourceSource): Promise<boolean>;
+  flushPersistence(): Promise<void>;
+  playMovie(stem: string): void;
+  getDiagnostics(): Record<string, unknown>;
+  getMovieStats(): MoviePlaybackStats | null;
+  getStateSummary(): {
+    readonly screen: ScreenRoute;
+    readonly assetsReady: boolean;
+    readonly scene: string;
+    readonly hasLine: boolean;
+    readonly lineToken: number | null;
+    readonly stageBg: string | null;
+    readonly spriteCount: number;
+    readonly saveSlots: readonly number[];
+    readonly movieStem: string | null;
+  };
+}
+
 declare global {
   interface Window {
     __wa2HandleBack?: () => boolean;
+    __wa2ActiveMovieStats?: () => MoviePlaybackStats | null;
+    __wa2RuntimeBridge?: Wa2RuntimeDebugBridge;
   }
 }
 
@@ -32,6 +60,17 @@ function isSpikeRouteRequested(): boolean {
   if (search.get('spike') === '1' || search.get('spike') === 'true') return true;
   const hash = window.location.hash.toLowerCase();
   return hash === '#/spike' || hash === '#spike' || hash.startsWith('#/spike?');
+}
+
+function isMockHarnessRequested(): boolean {
+  if (typeof window === 'undefined') return false;
+  const search = new URLSearchParams(window.location.search);
+  return (
+    search.get('mock') === '1' ||
+    search.get('mock') === 'true' ||
+    search.has('platform') ||
+    search.has('demo')
+  );
 }
 
 function readDevScreenParam(): ScreenRoute | undefined {
@@ -51,7 +90,8 @@ function readDevPlatformParam(): 'android' | 'ios' | 'web' | undefined {
 function Wa2AppShell() {
   const store = useAppStoreApi();
   const screen = useAppStore((s) => s.screen);
-  const platform = useAppStore((s) => s.runtime.platform);
+  const runtime = useAppStore((s) => s.runtime);
+  const platform = runtime.platform;
 
   // Wire Android hardware back button (`window.__wa2HandleBack`) + PlatformServices.onHardwareBack
   useEffect(() => {
@@ -65,6 +105,61 @@ function Wa2AppShell() {
       }
     };
   }, [store, platform]);
+
+  // Hydrate real production runtime (engine data, 6-step legacy migration, settings, saves, sync, auto-mount)
+  useEffect(() => {
+    if (!runtime.initialize) return;
+    let alive = true;
+    void runtime.initialize({
+      getSettings: () => store.getState().settings,
+      onHydrated: (payload) => {
+        if (!alive) return;
+        store.getState().hydrateFromRealRuntime(payload);
+      },
+      onCloudSyncChange: (cloudSync) => {
+        if (!alive) return;
+        store.getState().applyCloudSyncState(cloudSync);
+      },
+      onFuriganaReady: () => {
+        if (!alive) return;
+        store.getState().refreshCurrentLine();
+      },
+    });
+    return () => {
+      alive = false;
+    };
+  }, [runtime, store]);
+
+  // Secret-free diagnostic & E2E verification bridge (zero credentials exposed).
+  useEffect(() => {
+    const bridge: Wa2RuntimeDebugBridge = {
+      mountResourceSource: (source) => store.getState().mountRealResourceSource(source),
+      flushPersistence: () => runtime.flushPersistence?.() ?? Promise.resolve(),
+      playMovie: (stem) => store.getState().playMovie(stem),
+      getDiagnostics: () => runtime.getDiagnostics?.() ?? {},
+      getMovieStats: () => window.__wa2ActiveMovieStats?.() ?? null,
+      getStateSummary: () => {
+        const s = store.getState();
+        return {
+          screen: s.screen,
+          assetsReady: s.assetsReady,
+          scene: s.scene,
+          hasLine: s.currentLine !== null,
+          lineToken: s.currentLine?.ref.token ?? null,
+          stageBg: s.stage.bg,
+          spriteCount: s.stage.sprites.length,
+          saveSlots: Object.keys(s.saves).map(Number),
+          movieStem: s.movieStem,
+        };
+      },
+    };
+    window.__wa2RuntimeBridge = bridge;
+    return () => {
+      if (window.__wa2RuntimeBridge === bridge) {
+        delete window.__wa2RuntimeBridge;
+      }
+    };
+  }, [runtime, store]);
 
   // Optional dev/preview overlay triggers via query string (for Playwright visual checks)
   useEffect(() => {
@@ -121,12 +216,17 @@ export function App({
 }: AppProps) {
   const showSpike = initialRoute === 'spike' || (initialRoute === undefined && isSpikeRouteRequested());
 
-  const appStore = useMemo(() => {
-    if (providedStore) return providedStore;
-    const devPlatform = readDevPlatformParam();
-    const resolvedRuntime =
-      runtime ??
-      createMockUiRuntime(
+  const { appStore, ownedRuntime } = useMemo(() => {
+    if (providedStore) return { appStore: providedStore, ownedRuntime: null as Wa2UiRuntime | null };
+
+    let resolvedRuntime: Wa2UiRuntime;
+    let owned: Wa2UiRuntime | null = null;
+
+    if (runtime) {
+      resolvedRuntime = runtime;
+    } else if (isMockHarnessRequested()) {
+      const devPlatform = readDevPlatformParam();
+      resolvedRuntime = createMockUiRuntime(
         devPlatform === 'android'
           ? {
               platformCapabilities: {
@@ -153,12 +253,26 @@ export function App({
               }
             : {},
       );
+    } else {
+      const platform = getPlatformServices() ?? createPlatformServices();
+      resolvedRuntime = createRealUiRuntime(platform);
+      owned = resolvedRuntime;
+    }
+
     const resolvedScreen = initialScreen ?? readDevScreenParam();
-    return createWa2AppStore(resolvedRuntime, {
+    const createdStore = createWa2AppStore(resolvedRuntime, {
       ...(resolvedScreen ? { initialScreen: resolvedScreen } : {}),
       ...(initialSettings ? { initialSettings } : {}),
     });
+    return { appStore: createdStore, ownedRuntime: owned };
   }, [providedStore, runtime, initialScreen, initialSettings]);
+
+  useEffect(() => {
+    if (!ownedRuntime) return;
+    return () => {
+      ownedRuntime.dispose?.();
+    };
+  }, [ownedRuntime]);
 
   if (showSpike) {
     return <SpikePage />;
