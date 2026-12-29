@@ -156,11 +156,11 @@ export function ConfigPanel({
   ];
 
   const presetOptions = [
-    { value: 85, label: `${strings.textScaleSmall} 85%` },
-    { value: 100, label: `${strings.textScaleNormal} 100%` },
-    { value: 115, label: `${strings.textScaleLarge} 115%` },
-    { value: 130, label: `${strings.textScaleXLarge} 130%` },
-    { value: 145, label: `${strings.textScaleXXLarge} 145%` },
+    { value: 85, name: strings.textScaleSmall, pct: '85%' },
+    { value: 100, name: strings.textScaleNormal, pct: '100%' },
+    { value: 115, name: strings.textScaleLarge, pct: '115%' },
+    { value: 130, name: strings.textScaleXLarge, pct: '130%' },
+    { value: 145, name: strings.textScaleXXLarge, pct: '145%' },
   ];
 
   const otaStateText =
@@ -228,14 +228,32 @@ export function ConfigPanel({
               onChange={(v) => updateSettings((s) => ({ ...s, autoDelayMs: v * 100 }))}
             />
 
-            <OptionRow label={strings.configFontPresets}>
-              <Segmented<number>
-                testId="config-text-scale-presets"
-                selected={TextScale.clamp(settings.textScale)}
-                onSelect={setTextScale}
-                options={presetOptions}
-              />
-            </OptionRow>
+            <div className="wa2-option-row wa2-option-row--stack">
+              <div className="wa2-option-label">{strings.configFontPresets}</div>
+              <div
+                className="wa2-font-preset-grid"
+                role="radiogroup"
+                aria-label={strings.configFontPresets}
+                data-testid="config-text-scale-presets"
+              >
+                {presetOptions.map((opt) => {
+                  const active = TextScale.clamp(settings.textScale) === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`wa2-font-preset-item ${active ? 'wa2-font-preset-item--active' : ''}`}
+                      onClick={() => setTextScale(opt.value)}
+                    >
+                      <span className="wa2-font-preset-name">{opt.name}</span>
+                      <span className="wa2-font-preset-pct">{opt.pct}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             <div className="wa2-step-slider-row">
               <span className="wa2-slider-label">{strings.configFontSize}</span>

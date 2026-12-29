@@ -1,8 +1,27 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAppStore, useStrings, useViewport } from '../../app/AppContext.js';
 import { IconLock } from '../../components/Icons.js';
 import { CloseButton, MenuButton, Segmented } from '../../components/Primitives.js';
-import type { ReplayCategory } from '../../adapters/types.js';
+import type { ReplayCategory, SceneReplayItem } from '../../adapters/types.js';
+
+function ReplayThumbImage({ item }: { readonly item: SceneReplayItem }) {
+  const runtime = useAppStore((s) => s.runtime);
+  const [src, setSrc] = useState<string>(() => runtime.getReplayPreviewUrl(item));
+
+  useEffect(() => {
+    setSrc(runtime.getReplayPreviewUrl(item));
+    if (!runtime.loadReplayImageUrl) return;
+    let alive = true;
+    void runtime.loadReplayImageUrl(item).then((realUrl) => {
+      if (alive && realUrl) setSrc(realUrl);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [runtime, item]);
+
+  return <img src={src} alt={item.titleCn} loading="lazy" />;
+}
 
 type ReplayFilter = 'ALL' | ReplayCategory;
 
@@ -94,7 +113,7 @@ export function SceneReplayScreen() {
               >
                 <div className="wa2-replay-thumb">
                   {unlocked ? (
-                    <img src={runtime.getReplayPreviewUrl(entry)} alt={entry.titleCn} loading="lazy" />
+                    <ReplayThumbImage item={entry} />
                   ) : (
                     <div className="wa2-locked-placeholder">
                       <IconLock size={18} />

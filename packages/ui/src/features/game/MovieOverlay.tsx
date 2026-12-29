@@ -1,17 +1,92 @@
+import { useEffect, useRef, useState } from 'react';
+import type { MovieController } from '../../adapters/movie-controller.js';
 import { useAppStore, useStrings } from '../../app/AppContext.js';
 import { IconFastForward } from '../../components/Icons.js';
 
 /**
  * Letterboxed 16:9 movie presentation with exact Android `MovieSkipGate` (`HINT_MS = 2200 ms`).
- * First tap/Back on an unwatched movie shows the bottom-right `"Tap again to skip"` pill;
- * second tap/Back while visible skips and records stem in `settings.viewedMovies`.
+ * Drives real `MovieController` (`wa2-movie-worker.ts` + `wa2movie.wasm` YUV420p WebGL2 + WebAudio)
+ * or loose `mvNN.mp4` `<video>` when real assets are mounted; keeps mock placeholder in tests.
  */
 export function MovieOverlay() {
   const strings = useStrings();
+  const runtime = useAppStore((s) => s.runtime);
   const movieStem = useAppStore((s) => s.movieStem);
   const hintVisible = useAppStore((s) => s.movieHintVisible);
   const quality = useAppStore((s) => s.settings.movieQuality);
+  const autoSdResolved = useAppStore((s) => s.settings.movieAutoSdResolved);
+  const bgmVolume = useAppStore((s) => s.settings.bgmVolume);
   const requestMovieSkip = useAppStore((s) => s.requestMovieSkip);
+  const finishMovie = useAppStore((s) => s.finishMovie);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const controllerRef = useRef<MovieController | null>(null);
+  const [mp4Url, setMp4Url] = useState<string | null>(null);
+  const [movieError, setMovieError] = useState<string | null>(null);
+
+  const hasRealMoviePipeline = typeof runtime.createMovieController === 'function';
+
+  useEffect(() => {
+    if (!movieStem || !hasRealMoviePipeline) {
+      setMp4Url(null);
+      setMovieError(null);
+      return;
+    }
+
+    const ctrl = runtime.createMovieController?.() ?? null;
+    if (!ctrl) return;
+    controllerRef.current = ctrl;
+    window.__wa2ActiveMovieStats = () => ctrl.getStats();
+    let cancelled = false;
+    let revokeMp4: (() => void) | null = null;
+
+    setMovieError(null);
+    setMp4Url(null);
+
+    void ctrl.resolveLooseMp4Url(movieStem).then((loose) => {
+      if (cancelled) {
+        loose?.revoke();
+        return;
+      }
+      if (loose) {
+        revokeMp4 = loose.revoke;
+        setMp4Url(loose.url);
+        return;
+      }
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      ctrl.startWasmOnCanvas(canvas, {
+        stem: movieStem,
+        quality,
+        autoSdResolved,
+        volume: Math.max(0, Math.min(1, bgmVolume / 100)),
+        onAutoSdResolved: (recommendSd) => {
+          updateSettings((prev) => ({ ...prev, movieAutoSdResolved: recommendSd }));
+        },
+        onEnded: () => {
+          if (!cancelled) finishMovie();
+        },
+        onError: (msg) => {
+          if (!cancelled) {
+            setMovieError(msg);
+          }
+        },
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      ctrl.stop();
+      if (controllerRef.current === ctrl) {
+        controllerRef.current = null;
+      }
+      if (window.__wa2ActiveMovieStats) {
+        delete window.__wa2ActiveMovieStats;
+      }
+      revokeMp4?.();
+    };
+  }, [movieStem, hasRealMoviePipeline, runtime, quality, autoSdResolved, bgmVolume, finishMovie, updateSettings]);
 
   if (!movieStem) return null;
 
@@ -24,10 +99,39 @@ export function MovieOverlay() {
       onClick={requestMovieSkip}
     >
       <div className="wa2-movie-frame">
-        <div className="wa2-movie-placeholder">
-          <div className="wa2-movie-stem">{movieStem}.pak</div>
-          <div className="wa2-muted">16:9 Movie Playback · Quality: {quality}</div>
-        </div>
+        {hasRealMoviePipeline ? (
+          mp4Url ? (
+            <video
+              src={mp4Url}
+              className="wa2-movie-video"
+              data-testid="movie-video"
+              autoPlay
+              playsInline
+              onEnded={finishMovie}
+            />
+          ) : (
+            <>
+              <canvas
+                ref={canvasRef}
+                width={1280}
+                height={720}
+                className="wa2-movie-canvas"
+                data-testid="movie-canvas"
+              />
+              {movieError && (
+                <div className="wa2-movie-placeholder">
+                  <div className="wa2-movie-stem">{movieStem}</div>
+                  <div className="wa2-muted">{movieError}</div>
+                </div>
+              )}
+            </>
+          )
+        ) : (
+          <div className="wa2-movie-placeholder">
+            <div className="wa2-movie-stem">{movieStem}.pak</div>
+            <div className="wa2-muted">16:9 Movie Playback · Quality: {quality}</div>
+          </div>
+        )}
       </div>
 
       {hintVisible && (

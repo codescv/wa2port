@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent, type WheelEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent, type WheelEvent } from 'react';
 import { useAppStore, useStrings, useViewport } from '../../app/AppContext.js';
 import {
   IconChevronLeft,
@@ -20,6 +20,50 @@ function isVariationUnlocked(file: string, cgFlags: ReadonlySet<string>): boolea
 
 function isCardUnlocked(card: CgCardEntry, cgFlags: ReadonlySet<string>): boolean {
   return card.variations.some((v) => isVariationUnlocked(v, cgFlags)) || cgFlags.has(card.id.toLowerCase());
+}
+
+function CgThumbImage({
+  card,
+  variationIndex,
+  alt,
+  className,
+  style,
+  draggable,
+  loading,
+}: {
+  readonly card: CgCardEntry;
+  readonly variationIndex: number;
+  readonly alt: string;
+  readonly className?: string;
+  readonly style?: CSSProperties;
+  readonly draggable?: boolean;
+  readonly loading?: 'lazy' | 'eager';
+}) {
+  const runtime = useAppStore((s) => s.runtime);
+  const [src, setSrc] = useState<string>(() => runtime.getCgPreviewUrl(card, variationIndex));
+
+  useEffect(() => {
+    setSrc(runtime.getCgPreviewUrl(card, variationIndex));
+    if (!runtime.loadCgImageUrl) return;
+    let alive = true;
+    void runtime.loadCgImageUrl(card, variationIndex).then((realUrl) => {
+      if (alive && realUrl) setSrc(realUrl);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [runtime, card, variationIndex]);
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      className={className}
+      style={style}
+      draggable={draggable}
+      loading={loading}
+    />
+  );
 }
 
 /**
@@ -127,7 +171,7 @@ export function CgGalleryScreen() {
               >
                 <div className="wa2-cg-thumb">
                   {unlocked ? (
-                    <img src={runtime.getCgPreviewUrl(card, coverIdx)} alt={card.id} loading="lazy" />
+                    <CgThumbImage card={card} variationIndex={coverIdx} alt={card.id} loading="lazy" />
                   ) : (
                     <div className="wa2-locked-placeholder">
                       <IconLock size={18} />
@@ -149,7 +193,6 @@ export function CgGalleryScreen() {
           initialIndex={Math.min(viewerIndex, viewableCards.length - 1)}
           showAll={showAll}
           cgFlags={cgFlags}
-          getPreviewUrl={runtime.getCgPreviewUrl}
           onClose={() => setCgViewerOpen(false)}
         />
       )}
@@ -162,14 +205,12 @@ function CgViewer({
   initialIndex,
   showAll,
   cgFlags,
-  getPreviewUrl,
   onClose,
 }: {
   readonly cards: readonly CgCardEntry[];
   readonly initialIndex: number;
   readonly showAll: boolean;
   readonly cgFlags: ReadonlySet<string>;
-  readonly getPreviewUrl: (card: CgCardEntry, variationIndex: number) => string;
   readonly onClose: () => void;
 }) {
   const strings = useStrings();
@@ -317,8 +358,9 @@ function CgViewer({
       onPointerUp={onPointerUp}
     >
       {variantUnlocked ? (
-        <img
-          src={getPreviewUrl(card, safeVar)}
+        <CgThumbImage
+          card={card}
+          variationIndex={safeVar}
           alt={stemLabel}
           className="wa2-cg-viewer-img"
           draggable={false}

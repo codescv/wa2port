@@ -1,6 +1,7 @@
 import type {
   DialogueLine,
   LineRef,
+  ResourceSource,
   SaveData,
   StageState,
   SystemData,
@@ -9,12 +10,15 @@ import type {
 } from '@wa2port/engine';
 import type {
   ApkReleaseCheckResult,
+  CloudSyncManager,
   FolderImportProgress,
   OtaStatus,
   PlatformServices,
+  SettingsV2,
   StageRenderer,
   Wa2AudioEngine,
 } from '@wa2port/platform';
+import type { MovieController } from './movie-controller.js';
 
 export const AUTO_SLOT = -2;
 export const QUICK_SLOT = -1;
@@ -243,6 +247,32 @@ export interface AiCacheStats {
   readonly bytes: number;
 }
 
+export interface RuntimeHydrationPayload {
+  readonly settings: SettingsV2;
+  readonly aiSecrets: {
+    readonly geminiApiKey: string;
+    readonly vertexServiceAccountJson: string;
+    readonly vertexAccessToken: string;
+    readonly vertexApiKey: string;
+    readonly openAIApiKey: string;
+    readonly extraHeaders: string;
+  };
+  readonly saves: Readonly<Record<number, SaveSlotMeta>>;
+  readonly lockedSlots: Readonly<Record<number, boolean>>;
+  readonly otaStatus: OtaStatus | null;
+  readonly offlinePack: OfflinePackUiState;
+  readonly cloudSync: CloudSyncUiState;
+  readonly assetsReady: boolean;
+  readonly assetLabel: string | null;
+  readonly preflightRows: readonly PakPreflightRow[];
+}
+
+export interface MountAssetsResult {
+  readonly assetsReady: boolean;
+  readonly assetLabel: string;
+  readonly preflightRows: readonly PakPreflightRow[];
+}
+
 export interface Wa2UiRuntime {
   readonly platform: PlatformServices;
   readonly engine: Wa2EngineApi;
@@ -254,16 +284,75 @@ export interface Wa2UiRuntime {
   readonly initialPreflight: readonly PakPreflightRow[];
   readonly initialResourceLabel: string | null;
   readonly initialOtaStatus: OtaStatus | null;
+  /** True for production real runtime (skips demo save seeding). */
+  readonly isRealRuntime?: boolean;
+  /** Real CloudSyncManager when running with production platform services. */
+  readonly cloudSyncManager?: CloudSyncManager;
   /** Render a synthetic or real CG card preview data URL (zero game assets in mock). */
   getCgPreviewUrl(card: CgCardEntry, variationIndex: number): string;
   getReplayPreviewUrl(item: SceneReplayItem): string;
+  /** Optional async real TGA decoder for CG/Replay thumbnails & viewer. */
+  loadCgImageUrl?(card: CgCardEntry, variationIndex: number): Promise<string | null>;
+  loadReplayImageUrl?(item: SceneReplayItem): Promise<string | null>;
   /** Explain a line (2-stage skeleton -> data; Simplified Chinese output). */
-  explainLine(line: DialogueLine, opts: { forceOnline?: boolean; hasOfflinePack: boolean; personaId: string }): Promise<AiBreakdownData>;
-  askFollowUp(question: string, data: AiBreakdownData, personaId: string): Promise<string>;
-  testAiConnection(model: string): Promise<AiTestResult>;
+  explainLine(
+    line: DialogueLine,
+    opts: {
+      forceOnline?: boolean;
+      hasOfflinePack: boolean;
+      personaId: string;
+      settings?: SettingsV2;
+      aiSecrets?: RuntimeHydrationPayload['aiSecrets'];
+    },
+  ): Promise<AiBreakdownData>;
+  askFollowUp(
+    question: string,
+    data: AiBreakdownData,
+    personaId: string,
+    opts?: {
+      settings?: SettingsV2;
+      aiSecrets?: RuntimeHydrationPayload['aiSecrets'];
+    },
+  ): Promise<string>;
+  testAiConnection(
+    model: string,
+    opts?: {
+      settings?: SettingsV2;
+      aiSecrets?: RuntimeHydrationPayload['aiSecrets'];
+    },
+  ): Promise<AiTestResult>;
   importFolderMock?(onProgress: (p: FolderImportProgress) => void): Promise<readonly PakPreflightRow[]>;
   /** Trigger synthetic conflict list for verification/demo. */
   createDemoConflict?(localSlot: SaveSlotMeta | null): SyncConflictItem;
+
+  /** Real-runtime startup hydration (engine data, migration, settings, saves, sync, auto-mount). */
+  initialize?(callbacks: {
+    getSettings: () => SettingsV2;
+    onHydrated: (payload: RuntimeHydrationPayload) => void;
+    onCloudSyncChange: (state: CloudSyncUiState) => void;
+    onFuriganaReady: () => void;
+  }): Promise<RuntimeHydrationPayload>;
+  /** Mounts a real `ResourceSource` (Android SAF / iOS bookmark / Web FSA / FileList / Range test). */
+  mountResourceSource?(source: ResourceSource): Promise<MountAssetsResult>;
+  /** Mounts a Web `<input webkitdirectory>` `FileList` through `FileListResourceSource`. */
+  mountWebkitFiles?(files: FileList): Promise<MountAssetsResult>;
+  /** Reloads saves & system.json from persistent storage (e.g. after Cloud Sync). */
+  reloadPersistentData?(): Promise<{
+    readonly saves: Readonly<Record<number, SaveSlotMeta>>;
+    readonly lockedSlots: Readonly<Record<number, boolean>>;
+  }>;
+  persistSettings?(settings: SettingsV2): Promise<void>;
+  persistSaveSlot?(uiSlot: number, data: SaveData): Promise<boolean>;
+  persistSlotLock?(uiSlot: number, locked: boolean): Promise<void>;
+  deleteSaveSlot?(uiSlot: number): Promise<void>;
+  persistSystemData?(): Promise<void>;
+  flushPersistence?(): Promise<void>;
+  importOfflinePackFile?(file: File): Promise<OfflinePackUiState>;
+  deleteOfflinePackFile?(): Promise<void>;
+  resolveBgmPlayEvent?(slotNumber: number): import('@wa2port/engine').EngineEvent | null;
+  createMovieController?(): MovieController | null;
+  getDiagnostics?(): Record<string, unknown>;
+  dispose?(): void;
 }
 
 export function extractPlainTextFromRich(rich: { items: readonly { kind: string; codes?: Int32Array; base?: Int32Array }[] } | null): string {

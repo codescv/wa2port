@@ -1,8 +1,10 @@
 import type {
   ChoiceOption,
   DialogueLine,
+  EngineEvent,
   LineRef,
   OrientationMode,
+  ResourceSource,
   SaveData,
   StageState,
   WaitState,
@@ -30,6 +32,7 @@ import {
   type ConflictChoice,
   type OfflinePackUiState,
   type PakPreflightRow,
+  type RuntimeHydrationPayload,
   type SaveSlotMeta,
   type SyncConflictItem,
   type SyncProviderId,
@@ -159,6 +162,10 @@ export interface Wa2AppState {
   // Assets
   pickOrImportGameFolder(): Promise<void>;
   importWebkitDirectoryFiles(files: FileList): void;
+  mountRealResourceSource(source: ResourceSource): Promise<boolean>;
+  hydrateFromRealRuntime(payload: RuntimeHydrationPayload): void;
+  applyCloudSyncState(cloudSync: CloudSyncUiState): void;
+  refreshCurrentLine(): void;
   cancelFolderImport(): Promise<void>;
   rescanAssets(): Promise<void>;
 
@@ -179,6 +186,7 @@ export interface Wa2AppState {
   replayLineVoice(ref: LineRef): void;
   revealRubyGroup(groupId: number): void;
   revealPageRubyGroup(lineKey: string, groupId: number): void;
+  playMovie(stem: string): void;
   requestMovieSkip(): void;
   finishMovie(): void;
   showToast(message: string): void;
@@ -317,7 +325,8 @@ export function createWa2AppStore(
   let syncFbSeq = 0;
   let movieHintTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const initialSaves = opts.seedDemoSaves === false ? {} : seedInitialSaves(runtime);
+  const shouldSeedDemo = opts.seedDemoSaves ?? !runtime.isRealRuntime;
+  const initialSaves = shouldSeedDemo ? seedInitialSaves(runtime) : {};
   const initialLocked: Record<number, boolean> = {};
   for (const [k, v] of Object.entries(initialSaves)) {
     if (v.locked) initialLocked[Number(k)] = true;
@@ -334,10 +343,10 @@ export function createWa2AppStore(
   const initialScreen: ScreenRoute = opts.initialScreen ?? (assetsReady ? 'title' : 'assets');
 
   return createStore<Wa2AppState>((set, get) => {
-    const syncFromEngine = (resetReveal = true) => {
+    const syncFromEngine = (resetReveal = true, preDrainedEvents?: EngineEvent[]) => {
       const eng = runtime.engine;
       const line = eng.currentLine;
-      const events = eng.drainEvents();
+      const events = preDrainedEvents ? [...preDrainedEvents, ...eng.drainEvents()] : eng.drainEvents();
       let movieStem = get().movieStem;
       let movieSkipGate = get().movieSkipGate;
       let movieHintVisible = get().movieHintVisible;
@@ -354,6 +363,7 @@ export function createWa2AppStore(
           if (!get().inReplayMode) {
             get().autoSave(false);
           }
+          void runtime.persistSystemData?.().catch(() => {});
         } else if (ev.kind === 'GameEnded') {
           get().backToTitle(false);
           return;
@@ -397,7 +407,11 @@ export function createWa2AppStore(
     };
 
     const persistSettings = (next: SettingsV2) => {
-      void runtime.platform.writeTextFileAtomic('settings.json', JSON.stringify(next, null, 2)).catch(() => {});
+      if (runtime.persistSettings) {
+        void runtime.persistSettings(next).catch(() => {});
+      } else {
+        void runtime.platform.writeTextFileAtomic('settings.json', JSON.stringify(next, null, 2)).catch(() => {});
+      }
       runtime.audio.setVolumes(next.bgmVolume, next.seVolume, next.voiceVolume);
       if (runtime.platform.capabilities.supportsOrientationLock) {
         void runtime.platform.setOrientation(next.orientation).catch(() => {});
@@ -515,6 +529,7 @@ export function createWa2AppStore(
         if (s.screen === 'game' && autoSave && !s.inReplayMode) {
           s.autoSave(false);
         }
+        void runtime.persistSystemData?.().catch(() => {});
         runtime.audio.stopAll();
         void runtime.platform.setKeepAwake(false).catch(() => {});
         void runtime.platform.setImmersive(false).catch(() => {});
@@ -572,6 +587,16 @@ export function createWa2AppStore(
         try {
           const src = await runtime.platform.pickOrImportGameFolder(onProgress);
           if (src) {
+            if (runtime.mountResourceSource) {
+              const mounted = await runtime.mountResourceSource(src);
+              set({
+                assetsReady: mounted.assetsReady,
+                assetLabel: mounted.assetLabel,
+                preflightRows: mounted.preflightRows,
+                importProgress: null,
+              });
+              return;
+            }
             const entries = await src.listDir('');
             const names = new Set(entries.map((e) => e.lowerName));
             const rows = buildSyntheticPreflightRows(false).map((r) => {
@@ -601,6 +626,19 @@ export function createWa2AppStore(
 
       importWebkitDirectoryFiles(files) {
         if (!files || files.length === 0) return;
+        if (runtime.mountWebkitFiles) {
+          void runtime
+            .mountWebkitFiles(files)
+            .then((mounted) => {
+              set({
+                assetsReady: mounted.assetsReady,
+                assetLabel: mounted.assetLabel,
+                preflightRows: mounted.preflightRows,
+              });
+            })
+            .catch(() => {});
+          return;
+        }
         const lowerNames = new Set<string>();
         let hasIc = false;
         let hasMv = false;
@@ -632,6 +670,67 @@ export function createWa2AppStore(
         });
       },
 
+      async mountRealResourceSource(source) {
+        if (!runtime.mountResourceSource) return false;
+        const mounted = await runtime.mountResourceSource(source);
+        set((s) => ({
+          assetsReady: mounted.assetsReady,
+          assetLabel: mounted.assetLabel,
+          preflightRows: mounted.preflightRows,
+          screen: !opts.initialScreen && mounted.assetsReady && s.screen === 'assets' ? 'title' : s.screen,
+        }));
+        return mounted.assetsReady;
+      },
+
+      hydrateFromRealRuntime(payload) {
+        const mergedSettings: SettingsV2 = {
+          ...payload.settings,
+          ...opts.initialSettings,
+        };
+        runtime.audio.setVolumes(
+          mergedSettings.bgmVolume,
+          mergedSettings.seVolume,
+          mergedSettings.voiceVolume,
+        );
+        if (runtime.platform.capabilities.supportsOrientationLock) {
+          void runtime.platform.setOrientation(mergedSettings.orientation).catch(() => {});
+        }
+        set((s) => {
+          const nextScreen =
+            opts.initialScreen !== undefined
+              ? s.screen
+              : payload.assetsReady && s.screen === 'assets'
+                ? 'title'
+                : !payload.assetsReady && s.screen === 'title'
+                  ? 'assets'
+                  : s.screen;
+          return {
+            settings: mergedSettings,
+            aiSecrets: payload.aiSecrets,
+            saves: payload.saves,
+            lockedSlots: payload.lockedSlots,
+            latestContinuable: findLatestContinuable(payload.saves),
+            otaStatus: payload.otaStatus,
+            offlinePack: payload.offlinePack,
+            cloudSync: payload.cloudSync,
+            assetsReady: payload.assetsReady,
+            assetLabel: payload.assetLabel,
+            preflightRows: payload.preflightRows,
+            screen: nextScreen,
+          };
+        });
+      },
+
+      applyCloudSyncState(cloudSync) {
+        set({ cloudSync });
+      },
+
+      refreshCurrentLine() {
+        const line = runtime.engine.currentLine;
+        if (!line) return;
+        set({ currentLine: line });
+      },
+
       async cancelFolderImport() {
         await runtime.platform.cancelFolderImport().catch(() => {});
         set((s) => ({
@@ -642,6 +741,15 @@ export function createWa2AppStore(
       async rescanAssets() {
         const src = await runtime.platform.getResourceSource().catch(() => null);
         if (src) {
+          if (runtime.mountResourceSource) {
+            const mounted = await runtime.mountResourceSource(src);
+            set({
+              assetsReady: mounted.assetsReady,
+              assetLabel: mounted.assetLabel,
+              preflightRows: mounted.preflightRows,
+            });
+            return;
+          }
           set({ assetsReady: true, assetLabel: src.displayLabel, preflightRows: buildSyntheticPreflightRows(true) });
         } else {
           set({
@@ -718,11 +826,36 @@ export function createWa2AppStore(
           return;
         }
         const dt = Math.max(0, Math.min(100, deltaMs));
-        const line = s.currentLine;
         const skipping = s.holdSkipping || s.skipToggle;
 
-        if (skipping && s.choices.length === 0) {
-          const canSkip = s.settings.skipAll || (line?.read ?? false);
+        // Drive real LSCR VM clock & timed/frame waits every frame.
+        runtime.engine.skipUnread = s.settings.skipAll;
+        runtime.engine.skipMode = skipping ? (s.settings.skipAll ? 'ALL' : 'READ_ONLY') : 'OFF';
+        runtime.engine.update(dt);
+        const drained = runtime.engine.drainEvents();
+        const engLine = runtime.engine.currentLine;
+        const lineChanged =
+          engLine?.ref.token !== s.currentLine?.ref.token ||
+          engLine?.ref.scene !== s.currentLine?.ref.scene ||
+          (engLine === null) !== (s.currentLine === null);
+        const engineChanged =
+          drained.length > 0 ||
+          lineChanged ||
+          runtime.engine.stage.serial !== s.stage.serial ||
+          runtime.engine.choices.length !== s.choices.length ||
+          runtime.engine.wait !== s.wait ||
+          runtime.engine.isEnded;
+
+        if (engineChanged) {
+          syncFromEngine(lineChanged, drained);
+          if (get().screen !== 'game' || get().movieStem !== null) return;
+        }
+
+        const cur = get();
+        const line = cur.currentLine;
+
+        if (skipping && cur.choices.length === 0) {
+          const canSkip = cur.settings.skipAll || (line?.read ?? false);
           if (canSkip) {
             skipElapsedMs += dt;
             if (skipElapsedMs >= 60) {
@@ -736,10 +869,10 @@ export function createWa2AppStore(
           }
         }
 
-        if (line && !s.revealDone) {
+        if (line && !cur.revealDone) {
           const jpLen = extractPlainTextFromRich(line.jp).length;
           const cnLen = extractPlainTextFromRich(line.cn).length;
-          const speed = s.settings.textSpeed;
+          const speed = cur.settings.textSpeed;
           if (speed >= TEXT_SPEED_INSTANT) {
             revealAccumJp = jpLen;
             revealAccumCn = cnLen;
@@ -751,15 +884,15 @@ export function createWa2AppStore(
           const vJp = Math.floor(revealAccumJp);
           const vCn = Math.floor(revealAccumCn);
           const done = vJp >= jpLen && vCn >= cnLen;
-          if (vJp !== s.visibleJp || vCn !== s.visibleCn || done !== s.revealDone) {
+          if (vJp !== cur.visibleJp || vCn !== cur.visibleCn || done !== cur.revealDone) {
             set({ visibleJp: vJp, visibleCn: vCn, revealDone: done });
           }
           return;
         }
 
-        if (s.autoMode && s.revealDone && s.choices.length === 0 && !runtime.audio.isVoicePlaying) {
+        if (cur.autoMode && line && cur.revealDone && cur.choices.length === 0 && !runtime.audio.isVoicePlaying) {
           autoElapsedMs += dt;
-          if (autoElapsedMs >= s.settings.autoDelayMs) {
+          if (autoElapsedMs >= cur.settings.autoDelayMs) {
             autoElapsedMs = 0;
             runtime.engine.advance();
             syncFromEngine(true);
@@ -769,6 +902,7 @@ export function createWa2AppStore(
 
       onStageTap() {
         const s = get();
+        void runtime.audio.unlock().catch(() => {});
         if (s.windowHidden) {
           set({ windowHidden: false });
           return;
@@ -786,8 +920,15 @@ export function createWa2AppStore(
           return;
         }
         if (s.choices.length > 0) return;
+        const prevToken = s.currentLine?.ref.token;
+        const prevScene = s.currentLine?.ref.scene;
         runtime.engine.advance();
-        syncFromEngine(true);
+        const nextLine = runtime.engine.currentLine;
+        const lineChanged =
+          nextLine?.ref.token !== prevToken ||
+          nextLine?.ref.scene !== prevScene ||
+          (nextLine === null) !== (s.currentLine === null);
+        syncFromEngine(lineChanged);
         if (get().settings.aiPrefetchEnabled) {
           void get().runStudyBurstPrefetch();
         }
@@ -853,6 +994,18 @@ export function createWa2AppStore(
               [lineKey]: [...prev, groupId],
             },
           };
+        });
+      },
+
+      playMovie(stem) {
+        const lower = stem.trim().toLowerCase();
+        if (!lower) return;
+        const firstView = !get().settings.viewedMovies.includes(lower);
+        runtime.audio.pause();
+        set({
+          movieStem: stem.trim(),
+          movieSkipGate: new MovieSkipGate(firstView),
+          movieHintVisible: false,
         });
       },
 
@@ -928,13 +1081,17 @@ export function createWa2AppStore(
           saves: nextSaves,
           latestContinuable: findLatestContinuable(nextSaves),
         });
-        const fileName =
-          slot === AUTO_SLOT
-            ? 'saves/auto.json'
-            : slot === QUICK_SLOT
-              ? 'saves/quick.json'
-              : `saves/slot_${String(slot).padStart(2, '0')}.json`;
-        void runtime.platform.writeTextFileAtomic(fileName, JSON.stringify(data)).catch(() => {});
+        if (runtime.persistSaveSlot) {
+          void runtime.persistSaveSlot(slot, data).catch(() => {});
+        } else {
+          const fileName =
+            slot === AUTO_SLOT
+              ? 'saves/auto.json'
+              : slot === QUICK_SLOT
+                ? 'saves/quick.json'
+                : `saves/slot_${String(slot).padStart(2, '0')}.json`;
+          void runtime.platform.writeTextFileAtomic(fileName, JSON.stringify(data)).catch(() => {});
+        }
         return true;
       },
 
@@ -1008,7 +1165,11 @@ export function createWa2AppStore(
           saves: nextSaves,
           latestContinuable: findLatestContinuable(nextSaves),
         });
-        void runtime.platform.writeTextFileAtomic('saves/auto.json', JSON.stringify(data)).catch(() => {});
+        if (runtime.persistSaveSlot) {
+          void runtime.persistSaveSlot(AUTO_SLOT, data).catch(() => {});
+        } else {
+          void runtime.platform.writeTextFileAtomic('saves/auto.json', JSON.stringify(data)).catch(() => {});
+        }
       },
 
       performUndo() {
@@ -1034,16 +1195,20 @@ export function createWa2AppStore(
           [slot]: { ...meta, locked: nextLocked },
         };
         set({ lockedSlots: nextLockedMap, saves: nextSaves });
-        const lockedIds = Object.entries(nextLockedMap)
-          .filter(([, v]) => v)
-          .map(([k]) => Number(k))
-          .sort((a, b) => a - b);
-        void runtime.platform
-          .writeTextFileAtomic(
-            'saves/locks.json',
-            JSON.stringify({ version: 1, updatedAtMs: Date.now(), lockedSlots: lockedIds }),
-          )
-          .catch(() => {});
+        if (runtime.persistSlotLock) {
+          void runtime.persistSlotLock(slot, nextLocked).catch(() => {});
+        } else {
+          const lockedIds = Object.entries(nextLockedMap)
+            .filter(([, v]) => v)
+            .map(([k]) => Number(k))
+            .sort((a, b) => a - b);
+          void runtime.platform
+            .writeTextFileAtomic(
+              'saves/locks.json',
+              JSON.stringify({ version: 1, updatedAtMs: Date.now(), lockedSlots: lockedIds }),
+            )
+            .catch(() => {});
+        }
       },
 
       deleteSlot(slot) {
@@ -1055,8 +1220,12 @@ export function createWa2AppStore(
           saves: nextSaves,
           latestContinuable: findLatestContinuable(nextSaves),
         });
-        const fileName = slot === QUICK_SLOT ? 'saves/quick.json' : `saves/slot_${String(slot).padStart(2, '0')}.json`;
-        void runtime.platform.deleteFile(fileName).catch(() => {});
+        if (runtime.deleteSaveSlot) {
+          void runtime.deleteSaveSlot(slot).catch(() => {});
+        } else {
+          const fileName = slot === QUICK_SLOT ? 'saves/quick.json' : `saves/slot_${String(slot).padStart(2, '0')}.json`;
+          void runtime.platform.deleteFile(fileName).catch(() => {});
+        }
       },
 
       setCgViewerOpen(open) {
@@ -1067,15 +1236,20 @@ export function createWa2AppStore(
         const entry = runtime.bgmCatalog.find((t) => t.slotNumber === slotNumber);
         if (!entry) return;
         void runtime.audio.unlock().catch(() => {});
-        const trackNum = String(entry.bgmId).padStart(3, '0');
-        runtime.audio.handle({
-          kind: 'PlayBgm',
-          track: entry.bgmId,
-          intro: entry.hasIntroLoop ? `BGM_${trackNum}_A.OGG` : null,
-          loop: entry.hasIntroLoop ? `BGM_${trackNum}_B.OGG` : `BGM_${trackNum}.OGG`,
-          fadeMs: 0,
-          volume: 255,
-        });
+        const resolved = runtime.resolveBgmPlayEvent?.(slotNumber);
+        if (resolved) {
+          runtime.audio.handle(resolved);
+        } else {
+          const trackNum = String(entry.bgmId).padStart(3, '0');
+          runtime.audio.handle({
+            kind: 'PlayBgm',
+            track: entry.bgmId,
+            intro: entry.hasIntroLoop ? `BGM_${trackNum}_A.OGG` : null,
+            loop: entry.hasIntroLoop ? `BGM_${trackNum}_B.OGG` : `BGM_${trackNum}.OGG`,
+            fadeMs: 0,
+            volume: 255,
+          });
+        }
         set({ bgmCurrentSlot: slotNumber, bgmPlaying: true, bgmPaused: false });
       },
 
@@ -1165,6 +1339,8 @@ export function createWa2AppStore(
           const data = await runtime.explainLine(line, {
             hasOfflinePack: get().offlinePack.kind === 'installed',
             personaId: get().settings.aiPersonaId,
+            settings: get().settings,
+            aiSecrets: get().aiSecrets,
           });
           const cur = get().aiBreakdown;
           if (!cur || `${cur.lineRef.scene}:${cur.lineRef.token}` !== key) return;
@@ -1242,6 +1418,8 @@ export function createWa2AppStore(
           forceOnline: true,
           hasOfflinePack: get().offlinePack.kind === 'installed',
           personaId: get().settings.aiPersonaId,
+          settings: get().settings,
+          aiSecrets: get().aiSecrets,
         });
         const latest = get().aiBreakdown;
         if (!latest) return;
@@ -1266,7 +1444,10 @@ export function createWa2AppStore(
             sendingFollowUp: true,
           },
         });
-        const reply = await runtime.askFollowUp(trimmed, cur.status.data, get().settings.aiPersonaId);
+        const reply = await runtime.askFollowUp(trimmed, cur.status.data, get().settings.aiPersonaId, {
+          settings: get().settings,
+          aiSecrets: get().aiSecrets,
+        });
         const latest = get().aiBreakdown;
         if (!latest) return;
         set({
@@ -1293,7 +1474,10 @@ export function createWa2AppStore(
 
       async testAiConnection() {
         set({ aiTesting: true, aiTestResult: null });
-        const result = await runtime.testAiConnection(get().settings.ai.model);
+        const result = await runtime.testAiConnection(get().settings.ai.model, {
+          settings: get().settings,
+          aiSecrets: get().aiSecrets,
+        });
         set({ aiTesting: false, aiTestResult: result });
       },
 
@@ -1325,6 +1509,21 @@ export function createWa2AppStore(
       },
 
       async importLocalOfflinePack(file) {
+        if (runtime.importOfflinePackFile) {
+          try {
+            const installed = await runtime.importOfflinePackFile(file);
+            set({ offlinePack: installed });
+          } catch (err) {
+            set({
+              offlinePack: {
+                kind: 'error',
+                message: err instanceof Error ? err.message : String(err),
+                resumableBytes: 0,
+              },
+            });
+          }
+          return;
+        }
         set({
           offlinePack: {
             kind: 'installed',
@@ -1337,14 +1536,29 @@ export function createWa2AppStore(
       },
 
       deleteOfflinePack() {
+        void runtime.deleteOfflinePackFile?.().catch(() => {});
         set({ offlinePack: { kind: 'not-installed', partialBytes: 0 } });
       },
 
       selectSyncProvider(provider) {
+        if (runtime.cloudSyncManager) {
+          void runtime.cloudSyncManager.setActiveProvider(provider === 'webdav' ? 'WEBDAV' : 'GOOGLE_DRIVE');
+          return;
+        }
         set((s) => ({ cloudSync: { ...s.cloudSync, activeProvider: provider, lastError: null } }));
       },
 
       async signInDrive() {
+        if (runtime.cloudSyncManager) {
+          try {
+            await runtime.cloudSyncManager.signInGoogleDrive(
+              get().settings.webGoogleClientId.trim() || undefined,
+            );
+          } catch {
+            // CloudSyncManager pushes sanitized lastError to subscription.
+          }
+          return;
+        }
         set((s) => ({
           cloudSync: { ...s.cloudSync, driveSigningIn: true, lastError: null },
         }));
@@ -1364,6 +1578,10 @@ export function createWa2AppStore(
       },
 
       signOutDrive() {
+        if (runtime.cloudSyncManager) {
+          void runtime.cloudSyncManager.signOutGoogleDrive();
+          return;
+        }
         set((s) => ({
           cloudSync: {
             ...s.cloudSync,
@@ -1386,7 +1604,6 @@ export function createWa2AppStore(
 
       async connectWebDav(url, username, password) {
         const trimmed = url.trim();
-        set((s) => ({ cloudSync: { ...s.cloudSync, webDavTesting: true, lastError: null } }));
         if (
           trimmed.startsWith('http://') &&
           !trimmed.startsWith('http://localhost') &&
@@ -1402,6 +1619,15 @@ export function createWa2AppStore(
           }));
           return false;
         }
+        if (runtime.cloudSyncManager) {
+          try {
+            await runtime.cloudSyncManager.connectWebDav(trimmed, username.trim(), password ?? '');
+            return true;
+          } catch {
+            return false;
+          }
+        }
+        set((s) => ({ cloudSync: { ...s.cloudSync, webDavTesting: true, lastError: null } }));
         if (password !== null) {
           void runtime.platform.secureSet('sync.webdavPassword', password).catch(() => {});
         }
@@ -1419,6 +1645,10 @@ export function createWa2AppStore(
       },
 
       disconnectWebDav() {
+        if (runtime.cloudSyncManager) {
+          void runtime.cloudSyncManager.disconnectWebDav();
+          return;
+        }
         set((s) => ({
           cloudSync: {
             ...s.cloudSync,
@@ -1436,6 +1666,38 @@ export function createWa2AppStore(
             : cs.webDavConnected;
         if (!connected) {
           get().openConfig('CLOUD_SYNC');
+          return;
+        }
+        if (runtime.cloudSyncManager) {
+          try {
+            const res = await runtime.cloudSyncManager.syncNow();
+            if ((res.savesUpdated || res.systemUpdated) && runtime.reloadPersistentData) {
+              const reloaded = await runtime.reloadPersistentData();
+              set({
+                saves: reloaded.saves,
+                lockedSlots: reloaded.lockedSlots,
+                latestContinuable: findLatestContinuable(reloaded.saves),
+              });
+            }
+            set({
+              titleSyncFeedback: {
+                id: ++syncFbSeq,
+                message:
+                  res.pendingConflicts.length > 0
+                    ? `Sync completed with ${res.pendingConflicts.length} conflict(s)`
+                    : `Synced (↑${res.uploaded} ↓${res.downloaded})`,
+                isError: res.errors.length > 0,
+              },
+            });
+          } catch (err) {
+            set({
+              titleSyncFeedback: {
+                id: ++syncFbSeq,
+                message: err instanceof Error ? err.message : String(err),
+                isError: true,
+              },
+            });
+          }
           return;
         }
         set((s) => ({
@@ -1468,7 +1730,24 @@ export function createWa2AppStore(
         set({ conflictOverlayOpen: false });
       },
 
-      async resolveConflict(conflictId, _choice) {
+      async resolveConflict(conflictId, choice) {
+        if (runtime.cloudSyncManager) {
+          const pending = runtime.cloudSyncManager.getState().pendingConflicts;
+          const match = pending.find((c) => c.relativePath === conflictId);
+          if (match) {
+            await runtime.cloudSyncManager.resolveConflict(match, choice);
+            if (runtime.reloadPersistentData) {
+              const reloaded = await runtime.reloadPersistentData();
+              set({
+                saves: reloaded.saves,
+                lockedSlots: reloaded.lockedSlots,
+                latestContinuable: findLatestContinuable(reloaded.saves),
+              });
+            }
+            set((s) => ({ conflictOverlayOpen: s.cloudSync.conflicts.length > 0 }));
+            return;
+          }
+        }
         set((s) => ({ cloudSync: { ...s.cloudSync, isResolvingConflict: true } }));
         set((s) => {
           const remaining = s.cloudSync.conflicts.filter((c) => c.id !== conflictId);
@@ -1484,7 +1763,23 @@ export function createWa2AppStore(
         });
       },
 
-      async resolveAllConflicts(_choice) {
+      async resolveAllConflicts(choice) {
+        if (runtime.cloudSyncManager) {
+          const pending = [...runtime.cloudSyncManager.getState().pendingConflicts];
+          for (const c of pending) {
+            await runtime.cloudSyncManager.resolveConflict(c, choice);
+          }
+          if (runtime.reloadPersistentData) {
+            const reloaded = await runtime.reloadPersistentData();
+            set({
+              saves: reloaded.saves,
+              lockedSlots: reloaded.lockedSlots,
+              latestContinuable: findLatestContinuable(reloaded.saves),
+            });
+          }
+          set({ conflictOverlayOpen: false });
+          return;
+        }
         set((s) => ({
           cloudSync: {
             ...s.cloudSync,
