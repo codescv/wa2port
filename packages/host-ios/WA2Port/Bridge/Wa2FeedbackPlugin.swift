@@ -55,7 +55,7 @@ public final class Wa2FeedbackPlugin: CapacitorPlugin {
         extraSectionsProvider: {
           jsDiag.isEmpty
             ? []
-            : [VibeDiagnosticExtraSection(title: "WEB / JS LOG", body: jsDiag)]
+            : [VibeDiagnosticExtraSection(title: "WEB / JS LOG", content: jsDiag)]
         }
       )
       let sheet = VibeAgentFeedbackSheet(config: config, initialEmail: recipient)

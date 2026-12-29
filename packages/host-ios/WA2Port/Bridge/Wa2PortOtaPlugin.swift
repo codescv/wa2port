@@ -97,7 +97,7 @@ public final class Wa2PortOtaPlugin: CapacitorPlugin {
         switch res.status {
         case .staged:
           mapped = "downloaded"
-        case .requiresNativeUpdate:
+        case .incompatibleBridge:
           mapped = "requires-native-update"
         case .error:
           mapped = "error"

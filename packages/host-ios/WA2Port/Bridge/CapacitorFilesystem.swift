@@ -124,13 +124,13 @@ public final class CapacitorFilesystem: @unchecked Sendable {
       let sibling = dataRoot.standardizedFileURL
         .deletingLastPathComponent()
         .appendingPathComponent("VibeOTA", isDirectory: true)
-      if let canon = canonicalPath(of: sibling),
+      if let canon = Self.canonicalPath(of: sibling),
         isEqualOrDescendant(canonicalPath, of: canon, caseInsensitive: true)
       {
         return true
       }
       let nested = dataRoot.standardizedFileURL.appendingPathComponent("vibe_ota", isDirectory: true)
-      if let canon = canonicalPath(of: nested),
+      if let canon = Self.canonicalPath(of: nested),
         isEqualOrDescendant(canonicalPath, of: canon, caseInsensitive: true)
       {
         return true
