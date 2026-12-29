@@ -52,7 +52,15 @@ run(tsc, ['-p', 'packages/engine/tsconfig.json', '--noEmit', 'false', '--outDir'
 fs.writeFileSync(path.join(buildDir, 'package.json'), '{"type":"module"}\n');
 fs.symlinkSync(path.join(repo, 'packages', 'engine', 'node_modules'), path.join(buildDir, 'node_modules'), 'dir');
 
+const hasCore = fs.existsSync(path.join(repo, 'core'));
 if (flag('--kotlin')) {
+  if (!hasCore) {
+    console.error(
+      '[parity] ERROR: --kotlin requires the legacy core/ directory, which was removed after v2.0.0.\n' +
+        'See docs/capacitor/PARITY.md to regenerate goldens from commit 06a15ca0453d766df6d527b97b0ff3b55f87c3ea.',
+    );
+    process.exit(1);
+  }
   console.log('[parity] generating Kotlin goldens (legacy core/, temporary dumper)…');
   run('./gradlew', ['--offline', ':core:test', '--tests', 'com.wa2port.core.parity.ParityTraceDumper', '--rerun-tasks'], {
     WA2_ROOT: resourceDir,
@@ -426,13 +434,17 @@ if (!flag('--no-crossload') && haveKotlin) {
       writeFile(path.join(tsDir, 'crossload', `${label}.after.ndjson`), r2.text);
     }
   }
-  run('./gradlew', ['--offline', ':core:test', '--tests', 'com.wa2port.core.parity.ParityTraceDumper', '--rerun-tasks', '-q'], {
-    WA2_ROOT: resourceDir,
-    WA2_PARITY_OUT: outDir,
-    WA2_PARITY_MODE: 'crossload',
-  });
-  for (const f of fs.readdirSync(path.join(tsDir, 'crossload')).sort()) {
-    compareGroup('crossload', path.join('crossload', f), `ts->kotlin ${f.replace('.after.ndjson', '')}`);
+  if (!hasCore) {
+    console.log('[parity] crossload: SKIP (legacy core/ removed; see docs/capacitor/PARITY.md)');
+  } else {
+    run('./gradlew', ['--offline', ':core:test', '--tests', 'com.wa2port.core.parity.ParityTraceDumper', '--rerun-tasks', '-q'], {
+      WA2_ROOT: resourceDir,
+      WA2_PARITY_OUT: outDir,
+      WA2_PARITY_MODE: 'crossload',
+    });
+    for (const f of fs.readdirSync(path.join(tsDir, 'crossload')).sort()) {
+      compareGroup('crossload', path.join('crossload', f), `ts->kotlin ${f.replace('.after.ndjson', '')}`);
+    }
   }
 }
 

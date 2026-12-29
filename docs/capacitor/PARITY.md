@@ -124,34 +124,34 @@ real-asset suites (`archive`, `image`, `scenario`, `vm`, `gallery`, `deck-layout
 `furigana-pack`, `ai-pack-corpus`, `qa-verification`) skip the same way when
 `WA2_RESOURCE_DIR` is unset.
 
-## Regenerating goldens after `core/` is removed (M3+)
+## Regenerating goldens after `core/` is removed
 
-The Kotlin side is produced by a **temporary** JUnit dumper,
+The Kotlin side was produced by a temporary JUnit dumper,
 `core/src/test/kotlin/com/wa2port/core/parity/ParityTraceDumper.kt` (env-gated by
-`WA2_PARITY_OUT`; a no-op in the regular `:core:test` run). It is deleted together with `core/` in
-M3. **Before** the commit that deletes `core/`, tag the last commit that still contains `core/`
-and the dumper so it stays reachable even if branches are squashed (and push the tag together
-with the release branch):
+`WA2_PARITY_OUT`; a no-op in the regular `:core:test` run), which was deleted together with
+`core/` in v2.0.0. The last commit containing both `core/` and `ParityTraceDumper.kt` is:
 
-```bash
-git tag -a wa2port-parity-golden-v2 <last-commit-with-core> -m "Kotlin :core + ParityTraceDumper (parity goldens)"
+```text
+06a15ca0453d766df6d527b97b0ff3b55f87c3ea
 ```
 
-To regenerate fresh goldens later, check out that tag in a temporary worktree and point the
-harness at it:
+History remains reachable because the v2.0.0 release merges into `main` with `--no-ff` (no extra
+non-version git tag is created). To regenerate fresh Kotlin goldens later, check out that commit in
+a temporary worktree and run `golden-parity.mjs --kotlin`:
 
 ```bash
-git worktree add /tmp/wa2-legacy wa2port-parity-golden-v2
-( cd /tmp/wa2-legacy && JAVA_HOME=… ANDROID_HOME=… \
-    WA2_ROOT="$WA2_RESOURCE_DIR" WA2_PARITY_OUT="$WA2_PARITY_DIR" WA2_PARITY_MODE=golden \
-    ./gradlew --offline :core:test --tests com.wa2port.core.parity.ParityTraceDumper --rerun-tasks )
+git worktree add /tmp/wa2-legacy 06a15ca0453d766df6d527b97b0ff3b55f87c3ea
+( cd /tmp/wa2-legacy && JAVA_HOME=/path/to/jdk21 ANDROID_HOME=/path/to/Android/Sdk \
+    WA2_RESOURCE_DIR="$WA2_RESOURCE_DIR" WA2_PARITY_OUT="$WA2_PARITY_DIR" \
+    scripts/dev-env.sh node scripts/golden-parity.mjs --kotlin )
 scripts/dev-env.sh node scripts/golden-parity.mjs        # compares TS against $WA2_PARITY_DIR/kotlin
 git worktree remove /tmp/wa2-legacy
 ```
 
-The Kotlin `:core` sources are identical to the pre-migration baseline `c4b8dc5`; the dumper only
-adds the test file above (including `ParityRunner`, a line-for-line copy of `HeadlessRunner.run`
-that also hashes the stage and can record skipped messages, so `core/src/main` stays untouched).
+The Kotlin `:core` sources at that commit are identical to the pre-migration baseline `c4b8dc5`;
+the dumper only adds the test file above (including `ParityRunner`, a line-for-line copy of
+`HeadlessRunner.run` that also hashes the stage and can record skipped messages, so `core/src/main`
+stays untouched).
 
 ## Web platform floor
 
