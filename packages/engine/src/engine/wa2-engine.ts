@@ -269,11 +269,13 @@ export class Wa2Engine implements VmHost, Wa2EngineApi {
     this.voiceScene = data.voiceScene;
     this.speakerToken = data.speakerToken;
     this.pendingChoiceTokens.length = 0;
-    this.pendingChoiceTokens.push(...data.pendingChoices);
+    for (const t of data.pendingChoices) this.pendingChoiceTokens.push(t);
     this.currentLine = data.message ? this.resolve(data.message) : null;
     this.choices = [];
     this.backlogDeque.length = 0;
-    this.backlogDeque.push(...data.backlog);
+    // No spread: a hand-edited / cloud save may carry a huge array (RangeError). Keep the newest.
+    const backlog = data.backlog;
+    for (let i = Math.max(0, backlog.length - Wa2Engine.BACKLOG_MAX); i < backlog.length; i++) this.backlogDeque.push(backlog[i]!);
     this.events.push(Events.sceneChanged(this.scene));
     this.events.push(Events.STOP_VOICE);
     if (this.audio.bgmTrack > 0) {

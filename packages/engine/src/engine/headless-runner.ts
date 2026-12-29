@@ -1,6 +1,10 @@
 import type { ChoiceOption, EngineEvent } from './types.js';
 import { Wait } from '../script/lscr-vm.js';
 import type { Wa2Engine } from './wa2-engine.js';
+import type { StageState } from './types.js';
+import { stageJson } from './save-data.js';
+import { sha256Hex } from '../util/sha256.js';
+import { utf8Encode } from '../util/kt.js';
 
 /** One recorded stop of a headless run. */
 export interface TraceLine {
@@ -15,6 +19,16 @@ export interface TraceLine {
   readonly cg: string | null;
   readonly sprites: readonly string[];
   readonly lut: string | null;
+  /**
+   * SHA-256 (hex) of the full canonical `StageState` JSON (kotlinx / `SaveData` wire encoding:
+   * sprite geometry, transitions, tints, flashes, calendar, layers…) at this stop. Parity-only.
+   */
+  readonly stageSha256: string;
+}
+
+/** SHA-256 of the canonical (`SaveData` wire format) JSON of [stage]. */
+export function stageSha256(stage: StageState): string {
+  return sha256Hex(utf8Encode(stageJson(stage).toString()));
 }
 
 /**
@@ -31,6 +45,8 @@ export class HeadlessRunner {
     readonly engine: Wa2Engine,
     private readonly frameMs = 16,
     private readonly chooser: (choices: readonly ChoiceOption[]) => number = () => 0,
+    /** Also record messages that skip mode advances automatically (parity skip runs). */
+    private readonly recordAutoAdvanced = false,
   ) {}
 
   /** Runs until [maxLines] messages, game end, the scene leaving [stayIn], or [maxFrames]. */
@@ -47,7 +63,14 @@ export class HeadlessRunner {
         if (!engine.scene.toLowerCase().startsWith('catch')) break;
       }
       if (Wait.isClick(w)) {
-        if (engine.willAutoAdvance) continue;
+        if (engine.willAutoAdvance) {
+          if (this.recordAutoAdvanced) {
+            this.record();
+            lines++;
+            if (lines >= maxLines) return lines;
+          }
+          continue;
+        }
         this.record();
         lines++;
         if (lines >= maxLines) return lines;
@@ -83,6 +106,7 @@ export class HeadlessRunner {
       cg: st.cg,
       sprites: st.sprites.map((s) => s.image),
       lut: st.lut,
+      stageSha256: stageSha256(st),
     });
   }
 }

@@ -85,6 +85,7 @@ export const AiSettings = {
     if (!AiSettings.isVertex(s)) {
       return AiEndpoints.sanitizeValue(s.geminiApiKey).length === 0 && !hasBase ? strings.errAiMissingGeminiKey : null;
     }
+    if (!AiEndpoints.isValidVertexLocation(s)) return strings.errAiInvalidVertexLocation;
     switch (s.vertexAuthMode) {
       case VERTEX_AUTH_EXPRESS:
         return AiEndpoints.sanitizeValue(s.vertexApiKey).length === 0 ? strings.errAiMissingVertexExpressKey : null;
@@ -136,6 +137,7 @@ export const AiSettings = {
 const VERSION_SEGMENT = /\/(v1beta1|v1beta|v1alpha|v1)$/i;
 const ENDPOINT_TAIL = /\/(models|publishers|projects|chat)(\/.*)?$/i;
 const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const VERTEX_LOCATION = /^[a-z0-9-]+$/;
 const HEADER_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
 function isInvisibleOrOddSpace(c: number): boolean {
@@ -220,8 +222,7 @@ export const AiEndpoints = {
   vertexBase(s: AiProviderConfig): string {
     const custom = AiEndpoints.normalizeBaseUrl(s.customBaseUrl);
     if (custom.length > 0) return custom;
-    const l = stripWs(AiEndpoints.sanitizeValue(s.vertexLocation));
-    const loc = l.length > 0 ? l : 'global';
+    const loc = AiEndpoints.vertexLocation(s);
     return loc === 'global' ? 'https://aiplatform.googleapis.com' : `https://${loc}-aiplatform.googleapis.com`;
   },
 
@@ -230,6 +231,22 @@ export const AiEndpoints = {
     if (p !== null) return p;
     const v = AiEndpoints.sanitizeValue(s.geminiApiVersion).replace(/^\/+|\/+$/g, '');
     return v.length > 0 ? v : 'v1beta';
+  },
+
+  /**
+   * Sanitized Vertex location; `global` when blank. A value outside `[a-z0-9-]+` (it becomes part
+   * of the hostname) is never used — `validationError` reports it, and URLs fall back to `global`.
+   */
+  vertexLocation(s: AiProviderConfig): string {
+    const l = stripWs(AiEndpoints.sanitizeValue(s.vertexLocation));
+    if (l.length === 0) return 'global';
+    return VERTEX_LOCATION.test(l) ? l : 'global';
+  },
+
+  /** True when the (sanitized) Vertex location is blank or matches `[a-z0-9-]+`. */
+  isValidVertexLocation(s: AiProviderConfig): boolean {
+    const l = stripWs(AiEndpoints.sanitizeValue(s.vertexLocation));
+    return l.length === 0 || VERTEX_LOCATION.test(l);
   },
 
   vertexVersion(s: AiProviderConfig): string {
@@ -251,8 +268,7 @@ export const AiEndpoints = {
     if (s.vertexAuthMode === VERTEX_AUTH_EXPRESS) {
       return `${base}/publishers/google/models/${m}:generateContent?key=${enc(AiEndpoints.sanitizeValue(s.vertexApiKey))}`;
     }
-    const l = stripWs(AiEndpoints.sanitizeValue(s.vertexLocation));
-    const loc = l.length > 0 ? l : 'global';
+    const loc = AiEndpoints.vertexLocation(s);
     return `${base}/projects/${enc(AiEndpoints.sanitizeValue(s.vertexProject))}/locations/${enc(loc)}/publishers/google/models/${m}:generateContent`;
   },
 
