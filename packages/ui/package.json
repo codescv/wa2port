@@ -1,6 +1,6 @@
 {
   "name": "@wa2port/ui",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "WA2Port React 19 UI shell and M0 platform verification spike.",
   "license": "MIT",
   "type": "module",

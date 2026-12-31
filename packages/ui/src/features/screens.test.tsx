@@ -485,4 +485,63 @@ describe('WA2Port v2 UI screens, platform constraints, i18n, galleries, AI, and 
     });
     expect(clearGalleryImageCache).toHaveBeenCalledTimes(1);
   });
+
+  it('triggers TitleScreen auto-sync at most once on failure and surfaces sync error text', async () => {
+    const base = createMockUiRuntime();
+    let syncCalls = 0;
+    let store!: ReturnType<typeof createWa2AppStore>;
+    const runtime = {
+      ...base,
+      cloudSyncManager: {
+        syncNow: vi.fn(async () => {
+          syncCalls += 1;
+          store.setState((s) => ({
+            cloudSync: { ...s.cloudSync, isSyncing: true, lastError: null },
+          }));
+          await Promise.resolve();
+          store.setState((s) => ({
+            cloudSync: {
+              ...s.cloudSync,
+              isSyncing: false,
+              lastSyncedAtMs: 0,
+              lastError: 'Path is outside allowed directories: saves/locks.json',
+            },
+          }));
+          return {
+            uploaded: 0,
+            downloaded: 0,
+            conflicts: 0,
+            pendingConflicts: [],
+            errors: ['Path is outside allowed directories: saves/locks.json'],
+            savesUpdated: false,
+            systemUpdated: false,
+          };
+        }),
+      },
+    } as unknown as ReturnType<typeof createMockUiRuntime>;
+    store = createWa2AppStore(runtime, { initialScreen: 'title' });
+    store.setState({
+      settings: {
+        ...store.getState().settings,
+        cloudSyncAutoEnabled: true,
+      },
+      cloudSync: {
+        ...store.getState().cloudSync,
+        activeProvider: 'webdav',
+        webDavConnected: true,
+        isSyncing: false,
+        lastSyncedAtMs: 0,
+        lastError: null,
+      },
+    });
+
+    render(<App store={store} />);
+    await waitFor(() => expect(syncCalls).toBe(1));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(syncCalls).toBe(1);
+    expect(store.getState().titleSyncFeedback).toMatchObject({
+      message: 'Path is outside allowed directories: saves/locks.json',
+      isError: true,
+    });
+  });
 });

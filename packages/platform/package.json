@@ -1,6 +1,6 @@
 {
   "name": "@wa2port/platform",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "WA2Port PlatformServices, native Capacitor plugin contracts, and platform adapters.",
   "license": "MIT",
   "type": "module",

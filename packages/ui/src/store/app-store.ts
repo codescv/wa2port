@@ -1918,7 +1918,9 @@ export function createWa2AppStore(
                 message:
                   res.pendingConflicts.length > 0
                     ? `Sync completed with ${res.pendingConflicts.length} conflict(s)`
-                    : `Synced (↑${res.uploaded} ↓${res.downloaded})`,
+                    : res.errors.length > 0
+                      ? res.errors[0]!
+                      : `Synced (↑${res.uploaded} ↓${res.downloaded})`,
                 isError: res.errors.length > 0,
               },
             });

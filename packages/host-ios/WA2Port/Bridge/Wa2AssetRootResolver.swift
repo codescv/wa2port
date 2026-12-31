@@ -212,7 +212,7 @@ public final class Wa2AssetRootResolver: @unchecked Sendable {
       let candidate = active.url.appendingPathComponent(rel)
       guard
         let canon = CapacitorFilesystem.canonicalPath(of: candidate.resolvingSymlinksInPath()),
-        CapacitorFilesystem.isStrictDescendantWithTrailingSlash(canon, of: rootCanon),
+        CapacitorFilesystem.isContained(canon, within: rootCanon, strict: true),
         !CapacitorFilesystem.isInsideVibeOTA(canon, dataRoot: dataRoot),
         !CapacitorFilesystem.isInsideLibraryPreferences(canon)
       else {
@@ -227,7 +227,9 @@ public final class Wa2AssetRootResolver: @unchecked Sendable {
     for name in names {
       let child = dirURL.appendingPathComponent(name)
       guard let canon = CapacitorFilesystem.canonicalPath(of: child.resolvingSymlinksInPath()),
-        CapacitorFilesystem.isStrictDescendantWithTrailingSlash(canon, of: rootCanon)
+        CapacitorFilesystem.isContained(canon, within: rootCanon, strict: true),
+        !CapacitorFilesystem.isInsideVibeOTA(canon, dataRoot: dataRoot),
+        !CapacitorFilesystem.isInsideLibraryPreferences(canon)
       else { continue }
       guard let attrs = try? fm.attributesOfItem(atPath: canon) else { continue }
       let isDir = (attrs[.type] as? FileAttributeType) == .typeDirectory

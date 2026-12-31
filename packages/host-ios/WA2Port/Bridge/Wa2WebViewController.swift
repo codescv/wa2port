@@ -5,7 +5,8 @@ import WebKit
 
 /// Full-screen `WKWebView` hosting `@wa2port/ui` on the trimmed Capacitor 8 iOS bridge.
 @MainActor
-public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
+public final class Wa2WebViewController: UIViewController, UIScrollViewDelegate, Wa2ScreenController
+{
   public let bridge: CapacitorBridge
   public let schemeHandler: CapacitorSchemeHandler
   public let filesystem: CapacitorFilesystem
@@ -17,6 +18,9 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
   public let ota: Wa2PortOtaPlugin
   public private(set) var webView: WKWebView!
   private var immersive = false
+  private var isKeyboardVisible = false
+  private var isAdjustingScroll = false
+  private var isAdjustingZoom = false
   private var orientationMask: UIInterfaceOrientationMask = .all
   private var observers: [NSObjectProtocol] = []
 
@@ -99,13 +103,22 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
 
   public override func loadView() {
     let config = bridge.makeConfiguration(schemeHandler: schemeHandler)
-    let webView = WKWebView(frame: UIScreen.main.bounds, configuration: config)
+    let webView = WKWebView(frame: .zero, configuration: config)
     webView.isOpaque = false
     webView.backgroundColor = .black
     webView.scrollView.backgroundColor = .black
     webView.scrollView.contentInsetAdjustmentBehavior = .never
     webView.scrollView.bounces = false
     webView.scrollView.alwaysBounceVertical = false
+    webView.scrollView.alwaysBounceHorizontal = false
+    webView.scrollView.bouncesZoom = false
+    webView.scrollView.isScrollEnabled = false
+    webView.scrollView.minimumZoomScale = 1.0
+    webView.scrollView.maximumZoomScale = 1.0
+    webView.scrollView.showsVerticalScrollIndicator = false
+    webView.scrollView.showsHorizontalScrollIndicator = false
+    webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+    webView.scrollView.delegate = self
     webView.allowsBackForwardNavigationGestures = false
     webView.allowsLinkPreview = false
     #if DEBUG
@@ -125,6 +138,25 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
     let center = NotificationCenter.default
     observers.append(
       center.addObserver(
+        forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.isKeyboardVisible = true
+          self?.webView?.scrollView.isScrollEnabled = true
+        }
+      })
+    observers.append(
+      center.addObserver(
+        forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.isKeyboardVisible = false
+          self?.webView?.scrollView.isScrollEnabled = false
+          self?.resetViewportZoomAndOffset()
+        }
+      })
+    observers.append(
+      center.addObserver(
         forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
       ) { [weak self] _ in
         MainActor.assumeIsolated { self?.otaWatchdog.pause() }
@@ -140,13 +172,54 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
         forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
       ) { [weak self] _ in
         MainActor.assumeIsolated {
-          self?.syncSafeArea(force: true)
+          self?.resetViewportZoomAndOffset(preserveVerticalOffsetIfKeyboardVisible: true)
           self?.otaWatchdog.armIfNeeded()
         }
       })
 
     otaWatchdog.armIfNeeded()
     webView.load(URLRequest(url: URL(string: CapacitorServer.serverURL + "/")!))
+  }
+
+  // MARK: - UIScrollViewDelegate (Prevent iOS WKWebView input/pinch zoom width drift)
+
+  public func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+    nil
+  }
+
+  public func scrollViewDidZoom(_ scrollView: UIScrollView) {
+    guard !isAdjustingZoom, abs(scrollView.zoomScale - 1.0) > 0.001 else { return }
+    isAdjustingZoom = true
+    defer { isAdjustingZoom = false }
+    scrollView.setZoomScale(1.0, animated: false)
+  }
+
+  public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+    guard !isAdjustingScroll else { return }
+    let targetOffset = isKeyboardVisible ? CGPoint(x: 0, y: scrollView.contentOffset.y) : .zero
+    guard scrollView.contentOffset != targetOffset else { return }
+    isAdjustingScroll = true
+    defer { isAdjustingScroll = false }
+    scrollView.setContentOffset(targetOffset, animated: false)
+  }
+
+  public func resetViewportZoomAndOffset(preserveVerticalOffsetIfKeyboardVisible: Bool = false) {
+    guard isViewLoaded, let webView else { return }
+    let sv = webView.scrollView
+    if abs(sv.zoomScale - 1.0) > 0.001 {
+      isAdjustingZoom = true
+      sv.setZoomScale(1.0, animated: false)
+      isAdjustingZoom = false
+    }
+    let targetOffset =
+      (preserveVerticalOffsetIfKeyboardVisible && isKeyboardVisible)
+      ? CGPoint(x: 0, y: sv.contentOffset.y) : .zero
+    if sv.contentOffset != targetOffset {
+      isAdjustingScroll = true
+      sv.setContentOffset(targetOffset, animated: false)
+      isAdjustingScroll = false
+    }
+    syncSafeArea(force: true)
   }
 
   public override func viewSafeAreaInsetsDidChange() {
@@ -156,6 +229,14 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
 
   public override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
+    if let sv = webView?.scrollView {
+      if sv.zoomScale != 1.0 { sv.setZoomScale(1.0, animated: false) }
+      if !isKeyboardVisible {
+        if sv.contentOffset != .zero { sv.setContentOffset(.zero, animated: false) }
+      } else if sv.contentOffset.x != 0 {
+        sv.setContentOffset(CGPoint(x: 0, y: sv.contentOffset.y), animated: false)
+      }
+    }
     syncSafeArea()
   }
 
@@ -163,7 +244,9 @@ public final class Wa2WebViewController: UIViewController, Wa2ScreenController {
     to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator
   ) {
     super.viewWillTransition(to: size, with: coordinator)
-    coordinator.animate(alongsideTransition: nil) { [weak self] _ in self?.syncSafeArea() }
+    coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+      self?.resetViewportZoomAndOffset()
+    }
   }
 
   private var lastInsets: UIEdgeInsets?

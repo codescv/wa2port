@@ -1,6 +1,6 @@
 {
   "name": "@wa2port/engine",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "WA2Port pure TypeScript engine contracts and runtime (zero DOM/Node dependencies).",
   "license": "MIT",
   "type": "module",

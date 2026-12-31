@@ -38,7 +38,8 @@ public final class CapacitorFilesystem: @unchecked Sendable {
     var values = URLResourceValues()
     values.isExcludedFromBackup = false
     try? mutable.setResourceValues(values)
-    self.dataRoot = root.standardizedFileURL
+    let canonical = CapacitorFilesystem.canonicalPath(of: root) ?? root.standardizedFileURL.path
+    self.dataRoot = URL(fileURLWithPath: canonical, isDirectory: true).standardizedFileURL
     CapacitorPath.registerDataRoot(self.dataRoot)
   }
 
@@ -172,7 +173,7 @@ public final class CapacitorFilesystem: @unchecked Sendable {
       guard let canonicalRoot = canonicalPath(of: root.resolvingSymlinksInPath()) else {
         return false
       }
-      return isStrictDescendantWithTrailingSlash(canonicalTarget, of: canonicalRoot)
+      return isContained(canonicalTarget, within: canonicalRoot, strict: true)
     }
     return permitted ? canonicalTarget : nil
   }
@@ -190,12 +191,97 @@ public final class CapacitorFilesystem: @unchecked Sendable {
     }
     let permitted = allowedRoots.contains { root in
       guard let canonicalRoot = CapacitorFilesystem.canonicalPath(of: root) else { return false }
-      return CapacitorFilesystem.isEqualOrDescendant(
-        canonicalTarget, of: canonicalRoot, caseInsensitive: false)
+      return CapacitorFilesystem.isContained(canonicalTarget, within: canonicalRoot, strict: false)
     }
     guard permitted else {
       throw CapacitorPluginError(
         "Path is outside allowed directories: \(original)", code: "OS-PLUG-FILE-0005")
+    }
+  }
+
+  private struct InodeKey: Equatable {
+    let dev: dev_t
+    let ino: ino_t
+  }
+
+  private static func statInode(_ path: String, followSymlinks: Bool) -> (
+    key: InodeKey, isDirectory: Bool, isSymlink: Bool
+  )? {
+    var st = Darwin.stat()
+    let rc: Int32
+    if followSymlinks {
+      let fd = path.withCString { Darwin.open($0, O_EVTONLY) }
+      guard fd >= 0 else { return nil }
+      defer { _ = Darwin.close(fd) }
+      rc = Darwin.fstat(fd, &st)
+    } else {
+      rc = path.withCString { Darwin.lstat($0, &st) }
+    }
+    guard rc == 0 else { return nil }
+    let ftype = st.st_mode & S_IFMT
+    return (
+      InodeKey(dev: st.st_dev, ino: st.st_ino),
+      ftype == S_IFDIR,
+      ftype == S_IFLNK
+    )
+  }
+
+  /// Verifies that an already-canonicalized path `canonicalTarget` is contained within
+  /// `canonicalRoot` (strictly beneath when `strict == true`, or equal/beneath when `false`).
+  ///
+  /// Uses exact string prefix checking first, then falls back to kernel `(st_dev, st_ino)`
+  /// directory-ancestry verification. This safely handles case-insensitive APFS casing drift
+  /// (`WA2Port` vs `wa2port`), Unicode NFC/NFD differences, and `/var` vs `/private/var` prefixes
+  /// while remaining strict on case-sensitive volumes, sibling prefixes (`WA2Port_evil`), and
+  /// escaping symlinks.
+  public static func isContained(
+    _ canonicalTarget: String, within canonicalRoot: String, strict: Bool
+  ) -> Bool {
+    if strict {
+      if isStrictDescendantWithTrailingSlash(
+        canonicalTarget, of: canonicalRoot, caseInsensitive: false)
+      {
+        return true
+      }
+    } else {
+      if isEqualOrDescendant(canonicalTarget, of: canonicalRoot, caseInsensitive: false) {
+        return true
+      }
+    }
+
+    guard let rootInfo = statInode(canonicalRoot, followSymlinks: true), rootInfo.isDirectory else {
+      return false
+    }
+
+    var current = URL(fileURLWithPath: canonicalTarget).standardizedFileURL
+    var trailingCount = 0
+    while true {
+      if let startInfo = statInode(current.path, followSymlinks: false) {
+        if startInfo.isSymlink { return false }
+        var cursor = current
+        var stepsUp = 0
+        var visited = Set<String>()
+        while true {
+          let cursorPath = cursor.path
+          if !visited.insert(cursorPath).inserted { break }
+          guard let cursorInfo = statInode(cursorPath, followSymlinks: false) else { break }
+          if cursorInfo.isSymlink { return false }
+          if cursorInfo.key == rootInfo.key {
+            return strict ? (trailingCount > 0 || stepsUp > 0) : true
+          }
+          let parent = cursor.deletingLastPathComponent().standardizedFileURL
+          if parent.path == cursorPath { break }
+          cursor = parent
+          stepsUp += 1
+        }
+        return false
+      }
+      let name = current.lastPathComponent
+      if name.isEmpty || name == "." || name == ".." { return false }
+      let parent = current.deletingLastPathComponent().standardizedFileURL
+      if parent.path == current.path { return false }
+      trailingCount += 1
+      current = parent
     }
   }
 
@@ -212,9 +298,11 @@ public final class CapacitorFilesystem: @unchecked Sendable {
   }
 
   /// Strict trailing-slash prefix check (prevents `/wa2_evil` matching `/wa2` and never matches root itself).
-  public static func isStrictDescendantWithTrailingSlash(_ path: String, of root: String) -> Bool {
-    var p = path
-    var r = root
+  public static func isStrictDescendantWithTrailingSlash(
+    _ path: String, of root: String, caseInsensitive: Bool = false
+  ) -> Bool {
+    var p = caseInsensitive ? path.lowercased() : path
+    var r = caseInsensitive ? root.lowercased() : root
     while p.count > 1, p.hasSuffix("/") { p.removeLast() }
     while r.count > 1, r.hasSuffix("/") { r.removeLast() }
     if r == "/" { return p.hasPrefix("/") && p.count > 1 }
@@ -254,7 +342,7 @@ public final class CapacitorFilesystem: @unchecked Sendable {
         trailing.removeAll()
         continue
       }
-      let parent = current.deletingLastPathComponent()
+      let parent = current.deletingLastPathComponent().standardizedFileURL
       if parent.path == current.path {
         var result = current
         for component in trailing.reversed() {
@@ -272,13 +360,21 @@ public final class CapacitorFilesystem: @unchecked Sendable {
       return nil
     }
     defer { free(resolved) }
-    return String(cString: resolved)
+    let raw = String(cString: resolved)
+    if let canonical = try? URL(fileURLWithPath: raw)
+      .resourceValues(forKeys: [.canonicalPathKey]).canonicalPath,
+      !canonical.isEmpty
+    {
+      return canonical
+    }
+    return raw
   }
 
   static func isSandboxPath(_ path: String) -> Bool {
-    let name = CapacitorPath.dataRootName
-    return path.contains(CapacitorPath.containerMarker) || path.contains("/\(name)/")
-      || path.hasSuffix("/\(name)")
+    let lower = path.lowercased()
+    let name = CapacitorPath.dataRootName.lowercased()
+    return path.contains(CapacitorPath.containerMarker) || lower.contains("/\(name)/")
+      || lower.hasSuffix("/\(name)")
   }
 
   private func url(

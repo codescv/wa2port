@@ -50,12 +50,15 @@ body,
   margin: 0;
   padding: 0;
   width: 100%;
+  max-width: 100%;
   height: 100%;
   min-height: 100dvh;
   background: var(--wa2-night);
   color: var(--wa2-text);
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'Noto Sans CJK JP', 'Hiragino Sans', sans-serif;
   -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   overflow: hidden;
 }
 
@@ -503,7 +506,7 @@ textarea {
   border: 1px solid var(--wa2-accent-dim);
   background: rgba(8, 13, 26, 0.8);
   color: var(--wa2-text);
-  font-size: 0.86rem;
+  font-size: 1rem;
 }
 
 .wa2-text-input:focus,
@@ -709,6 +712,7 @@ textarea {
 .wa2-panel-scroll {
   flex: 1 1 auto;
   overflow-y: auto;
+  overflow-x: hidden;
   padding-bottom: 24px;
 }
 
@@ -717,16 +721,20 @@ textarea {
  * ========================================================================= */
 .wa2-title-screen {
   width: 100%;
+  max-width: 100%;
   height: 100%;
   background: linear-gradient(180deg, #1b2744 0%, #0b1020 55%, #05070d 100%);
   padding: calc(16px + var(--wa2-safe-top)) calc(20px + var(--wa2-safe-right))
     calc(18px + var(--wa2-safe-bottom)) calc(20px + var(--wa2-safe-left));
   overflow-y: auto;
+  overflow-x: hidden;
   position: relative;
 }
 
 .wa2-title-layout {
+  width: 100%;
   max-width: 1040px;
+  min-width: 0;
   min-height: 100%;
   margin: 0 auto;
   display: flex;
@@ -744,6 +752,7 @@ textarea {
 
 .wa2-title-hero {
   flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -796,6 +805,8 @@ textarea {
 
 .wa2-sync-pill {
   appearance: none;
+  min-width: min(152px, 100%);
+  max-width: 100%;
   min-height: 48px;
   padding: 5px 14px 5px 12px;
   border-radius: 24px;
@@ -898,6 +909,8 @@ textarea {
 
 .wa2-title-menu {
   width: 390px;
+  max-width: 100%;
+  min-width: 0;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -994,12 +1007,16 @@ textarea {
   left: 50%;
   bottom: calc(22px + var(--wa2-safe-bottom));
   transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 32px);
   padding: 9px 18px;
   border-radius: 20px;
   background: rgba(16, 26, 48, 0.94);
   border: 1px solid var(--wa2-accent);
   color: var(--wa2-text);
   font-size: 0.82rem;
+  text-align: center;
+  word-break: break-word;
   cursor: pointer;
   z-index: 40;
 }

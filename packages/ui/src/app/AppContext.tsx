@@ -21,8 +21,18 @@ const ViewportContext = createContext<ViewportInfo>({
 });
 
 function readViewport(): ViewportInfo {
-  const w = typeof window !== 'undefined' ? window.innerWidth : 412;
-  const h = typeof window !== 'undefined' ? window.innerHeight : 915;
+  const w =
+    typeof document !== 'undefined' && document.documentElement?.clientWidth
+      ? document.documentElement.clientWidth
+      : typeof window !== 'undefined'
+        ? window.innerWidth
+        : 412;
+  const h =
+    typeof document !== 'undefined' && document.documentElement?.clientHeight
+      ? document.documentElement.clientHeight
+      : typeof window !== 'undefined'
+        ? window.innerHeight
+        : 915;
   const isPortrait = ScreenClass.isPortrait(w, h);
   return { width: w, height: h, isPortrait, isCompact: ScreenClass.isCompact(isPortrait, w) };
 }
@@ -43,9 +53,20 @@ export function Wa2AppProvider({
       setVp(viewportOverride);
       return;
     }
-    const onResize = () => setVp(readViewport());
+    const onResize = () =>
+      setVp((prev) => {
+        const next = readViewport();
+        return prev.width === next.width && prev.height === next.height ? prev : next;
+      });
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    const vvp = window.visualViewport;
+    vvp?.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+      vvp?.removeEventListener('resize', onResize);
+    };
   }, [viewportOverride]);
 
   return (

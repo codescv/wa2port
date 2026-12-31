@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   formatRelativeTime,
   formatSceneLabel,
@@ -50,16 +50,39 @@ export function TitleScreen() {
   const openFeedback = useAppStore((s) => s.openFeedback);
   const dismissTitleSyncFeedback = useAppStore((s) => s.dismissTitleSyncFeedback);
 
-  // Auto-trigger cloud sync on title mount when connected & enabled (`TitleSyncController.kt`).
+  // Auto-trigger cloud sync once per title mount/provider when connected & enabled (`TitleSyncController.kt`).
+  // Guarded so a failed sync (where `lastSyncedAtMs` stays 0) never re-triggers an infinite retry loop.
+  const autoSyncAttemptedKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const connected =
       cloudSync.activeProvider === 'google-drive'
         ? cloudSync.driveSignedIn && !cloudSync.driveTokenExpired
         : cloudSync.webDavConnected;
-    if (autoSync && connected && !cloudSync.isSyncing && cloudSync.lastSyncedAtMs === 0) {
+    const providerKey = connected ? cloudSync.activeProvider : null;
+    if (!autoSync || !providerKey) {
+      autoSyncAttemptedKeyRef.current = null;
+      return;
+    }
+    if (
+      !cloudSync.isSyncing &&
+      cloudSync.lastSyncedAtMs === 0 &&
+      !cloudSync.lastError &&
+      autoSyncAttemptedKeyRef.current !== providerKey
+    ) {
+      autoSyncAttemptedKeyRef.current = providerKey;
       void syncNow();
     }
-  }, [autoSync, cloudSync.activeProvider, cloudSync.driveSignedIn, cloudSync.driveTokenExpired, cloudSync.webDavConnected, cloudSync.isSyncing, cloudSync.lastSyncedAtMs, syncNow]);
+  }, [
+    autoSync,
+    cloudSync.activeProvider,
+    cloudSync.driveSignedIn,
+    cloudSync.driveTokenExpired,
+    cloudSync.webDavConnected,
+    cloudSync.isSyncing,
+    cloudSync.lastSyncedAtMs,
+    cloudSync.lastError,
+    syncNow,
+  ]);
 
   useEffect(() => {
     if (!titleSyncFeedback) return;
