@@ -17,8 +17,8 @@ import {
 } from '@wa2port/engine';
 import type { Yuv420Frame } from '@wa2port/movie-wasm';
 
-export const WA2_APP_VERSION = '2.0.2';
-export const WA2_BUILD_NUMBER = 202;
+export const WA2_APP_VERSION = '2.0.3';
+export const WA2_BUILD_NUMBER = 203;
 
 export const ANDROID_GOOGLE_CLIENT_ID =
   '304560912778-cnl01d27bu8jrunpdf5rjfuj3blh9v9a.apps.googleusercontent.com';

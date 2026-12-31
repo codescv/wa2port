@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
-import { useAppStore, useStrings, useViewport } from '../../app/AppContext.js';
+import { AUTO_SLOT } from '../../adapters/types.js';
+import { useAppStore, useAppStoreApi, useStrings, useViewport } from '../../app/AppContext.js';
 import { IconFastForward, IconPlay, IconSparkles, IconVolume } from '../../components/Icons.js';
 import { AiBreakdownOverlay } from '../ai/AiBreakdownOverlay.js';
 import { ConfigPanel } from '../config/ConfigScreen.js';
@@ -37,6 +38,7 @@ import { QuickBar, type QuickBarAction } from './QuickBar.js';
 export function GameScreen() {
   const strings = useStrings();
   const vp = useViewport();
+  const storeApi = useAppStoreApi();
   const runtime = useAppStore((s) => s.runtime);
   const settings = useAppStore((s) => s.settings);
   const stage = useAppStore((s) => s.stage);
@@ -134,10 +136,22 @@ export function GameScreen() {
 
   // Attach StageRenderer & run vsync loop
   useEffect(() => {
+    let disposed = false;
     const canvas = canvasRef.current;
     if (canvas) {
       runtime.renderer.attach(canvas);
-      void runtime.renderer.setStage(stage);
+      const initialStage = storeApi.getState().stage;
+      void Promise.resolve(runtime.renderer.setStage(initialStage))
+        .then(() => {
+          if (disposed) return;
+          const cur = storeApi.getState();
+          if (cur.screen !== 'game' || cur.inReplayMode || cur.movieStem !== null) return;
+          const existingAuto = cur.saves[AUTO_SLOT];
+          if (!existingAuto || !existingAuto.thumbnail) {
+            cur.autoSave(true);
+          }
+        })
+        .catch(() => {});
     }
     let rafId = 0;
     let lastTs = -1;
@@ -150,10 +164,11 @@ export function GameScreen() {
     };
     rafId = requestAnimationFrame(loop);
     return () => {
+      disposed = true;
       cancelAnimationFrame(rafId);
       runtime.renderer.detach();
     };
-  }, [runtime, tickGame]);
+  }, [runtime, storeApi, tickGame]);
 
   // Quick-bar 3s auto-collapse / idle dim
   useEffect(() => {
@@ -171,7 +186,7 @@ export function GameScreen() {
       if (state === 'background') {
         setHoldSkip(false);
         runtime.audio.pause();
-        autoSave(false);
+        autoSave(true);
       } else {
         runtime.audio.resume();
       }

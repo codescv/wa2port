@@ -400,6 +400,7 @@ export function createWa2AppStore(
       let movieStem = get().movieStem;
       let movieSkipGate = get().movieSkipGate;
       let movieHintVisible = get().movieHintVisible;
+      let sceneChanged = false;
 
       for (const ev of events) {
         if (ev.kind === 'PlayMovie') {
@@ -410,9 +411,7 @@ export function createWa2AppStore(
           movieHintVisible = false;
           runtime.audio.pause();
         } else if (ev.kind === 'SceneChanged') {
-          if (!get().inReplayMode) {
-            get().autoSave(false);
-          }
+          sceneChanged = true;
           void runtime.persistSystemData?.().catch(() => {});
         } else if (ev.kind === 'GameEnded') {
           get().backToTitle(false);
@@ -422,7 +421,24 @@ export function createWa2AppStore(
         }
       }
 
-      void runtime.renderer.setStage(eng.stage);
+      const stageReady = Promise.resolve(runtime.renderer.setStage(eng.stage));
+      if (sceneChanged && !get().inReplayMode) {
+        const targetScene = eng.scene;
+        get().autoSave(false);
+        void stageReady
+          .then(() => {
+            const cur = get();
+            if (
+              cur.screen === 'game' &&
+              !cur.inReplayMode &&
+              cur.scene === targetScene &&
+              cur.movieStem === null
+            ) {
+              cur.autoSave(true);
+            }
+          })
+          .catch(() => {});
+      }
 
       const jpLen = line ? extractPlainTextFromRich(line.jp).length : 0;
       const cnLen = line ? extractPlainTextFromRich(line.cn).length : 0;
@@ -580,7 +596,7 @@ export function createWa2AppStore(
       backToTitle(autoSave = true) {
         const s = get();
         if (s.screen === 'game' && autoSave && !s.inReplayMode) {
-          s.autoSave(false);
+          s.autoSave(true);
         }
         void runtime.persistSystemData?.().catch(() => {});
         runtime.audio.stopAll();
@@ -1201,10 +1217,15 @@ export function createWa2AppStore(
         get().loadFromSlot(QUICK_SLOT);
       },
 
-      autoSave(captureThumb = false) {
+      autoSave(captureThumb = true) {
         const s = get();
         if (s.inReplayMode) return;
-        const thumb = captureThumb ? runtime.renderer.captureThumbnail() : null;
+        const captured =
+          captureThumb && s.movieStem === null ? runtime.renderer.captureThumbnail() : null;
+        const prevAuto = s.saves[AUTO_SLOT];
+        const fallbackThumb =
+          prevAuto && prevAuto.scene === runtime.engine.scene ? prevAuto.thumbnail : null;
+        const thumb = captured ?? fallbackThumb;
         const data = runtime.engine.save(thumb);
         const meta: SaveSlotMeta = {
           slot: AUTO_SLOT,

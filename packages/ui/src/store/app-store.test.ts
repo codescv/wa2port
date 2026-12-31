@@ -123,4 +123,30 @@ describe('Wa2AppStore edge cases, Undo, Prefetch, WebDAV policy, and __wa2Handle
     expect(store.getState().screen).toBe('title');
     expect(store.getState().handleBack()).toBe(false);
   });
+
+  it('captures thumbnail on backToTitle/autoSave and preserves same-scene thumbnail when capture returns null', () => {
+    const base = createMockUiRuntime();
+    let nextThumb: string | null = '/9j/4AAQSkZJRgABAQAAAQABAAD/';
+    const runtime = {
+      ...base,
+      renderer: {
+        ...base.renderer,
+        captureThumbnail: () => nextThumb,
+      },
+    };
+    const store = createWa2AppStore(runtime, { initialScreen: 'title', seedDemoSaves: false });
+
+    store.getState().startGame('1001');
+    store.getState().backToTitle(true);
+    expect(store.getState().saves[AUTO_SLOT]?.thumbnail).toBe('/9j/4AAQSkZJRgABAQAAAQABAAD/');
+    expect(store.getState().latestContinuable?.thumbnail).toBe('/9j/4AAQSkZJRgABAQAAAQABAAD/');
+
+    // Re-enter same scene; if a later autosave occurs when captureThumbnail returns null,
+    // keep the existing same-scene thumbnail instead of clobbering it.
+    store.getState().continueLatest();
+    nextThumb = null;
+    store.getState().autoSave(true);
+    expect(store.getState().saves[AUTO_SLOT]?.thumbnail).toBe('/9j/4AAQSkZJRgABAQAAAQABAAD/');
+    expect(store.getState().latestContinuable?.thumbnail).toBe('/9j/4AAQSkZJRgABAQAAAQABAAD/');
+  });
 });

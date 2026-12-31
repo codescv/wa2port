@@ -119,3 +119,22 @@ export function formatSceneLabel(scene: string, strings: UiStrings): string {
   if (first === '3') return strings.sceneLabelCoda(scene);
   return scene;
 }
+
+/**
+ * Normalizes a persisted save thumbnail (raw Base64 JPEG/PNG/WebP or `data:` URI,
+ * tolerating line-wrapped Base64 from legacy builds) into a browser-safe `<img>` `src`.
+ */
+export function thumbnailToDataUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('data:')) return trimmed;
+  const compact = trimmed.replace(/\s+/g, '');
+  if (!compact) return null;
+  let mime = 'image/jpeg';
+  if (compact.startsWith('iVBOR')) mime = 'image/png';
+  else if (compact.startsWith('UklGR')) mime = 'image/webp';
+  else if (compact.startsWith('R0lGOD')) mime = 'image/gif';
+  else if (compact.startsWith('PHN2Zy') || compact.startsWith('PD94bW')) mime = 'image/svg+xml';
+  return `data:${mime};base64,${compact}`;
+}

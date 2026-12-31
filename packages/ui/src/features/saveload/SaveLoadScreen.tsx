@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   formatSceneLabel,
   formatShortDate,
+  thumbnailToDataUrl,
   useAppStore,
   useStrings,
   useViewport,
@@ -146,15 +147,8 @@ export function SaveLoadPanel({
                 }}
               >
                 <div className="wa2-save-thumb">
-                  {meta?.thumbnail ? (
-                    <img
-                      src={
-                        meta.thumbnail.startsWith('data:')
-                          ? meta.thumbnail
-                          : `data:image/jpeg;base64,${meta.thumbnail}`
-                      }
-                      alt=""
-                    />
+                  {thumbnailToDataUrl(meta?.thumbnail) ? (
+                    <img src={thumbnailToDataUrl(meta?.thumbnail)!} alt="" />
                   ) : (
                     <div className="wa2-save-thumb-empty" />
                   )}

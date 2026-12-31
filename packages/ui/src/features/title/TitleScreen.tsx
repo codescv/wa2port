@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import {
   formatRelativeTime,
   formatSceneLabel,
+  thumbnailToDataUrl,
   useAppStore,
   useStrings,
   useViewport,
@@ -202,15 +203,8 @@ export function TitleScreen() {
               onClick={continueLatest}
             >
               <div className="wa2-continue-thumb">
-                {latest.thumbnail ? (
-                  <img
-                    src={
-                      latest.thumbnail.startsWith('data:')
-                        ? latest.thumbnail
-                        : `data:image/jpeg;base64,${latest.thumbnail}`
-                    }
-                    alt=""
-                  />
+                {thumbnailToDataUrl(latest.thumbnail) ? (
+                  <img src={thumbnailToDataUrl(latest.thumbnail)!} alt="" />
                 ) : (
                   <div className="wa2-continue-thumb-placeholder">
                     <IconPlay size={22} />

@@ -544,4 +544,30 @@ describe('WA2Port v2 UI screens, platform constraints, i18n, galleries, AI, and 
       isError: true,
     });
   });
+
+  it('renders Continue card screenshot for raw JPEG, PNG, and line-wrapped Base64 thumbnails', () => {
+    const runtime = createMockUiRuntime();
+    const store = createWa2AppStore(runtime, { initialScreen: 'title' });
+    const latest = store.getState().latestContinuable!;
+
+    // Line-wrapped PNG base64 should decode with image/png MIME and stripped whitespace.
+    const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAA\nAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    store.setState({
+      latestContinuable: { ...latest, thumbnail: pngB64 },
+    });
+    const { container, rerender } = render(<App store={store} />);
+    const img1 = container.querySelector('.wa2-continue-thumb img') as HTMLImageElement | null;
+    expect(img1).not.toBeNull();
+    expect(img1!.getAttribute('src')).toBe(`data:image/png;base64,${pngB64.replace(/\s+/g, '')}`);
+
+    // Raw JPEG base64 should decode with image/jpeg MIME.
+    act(() => {
+      store.setState({
+        latestContinuable: { ...latest, thumbnail: '/9j/4AAQSkZJRgABAQAAAQABAAD/' },
+      });
+    });
+    rerender(<App store={store} />);
+    const img2 = container.querySelector('.wa2-continue-thumb img') as HTMLImageElement | null;
+    expect(img2!.getAttribute('src')).toBe('data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/');
+  });
 });

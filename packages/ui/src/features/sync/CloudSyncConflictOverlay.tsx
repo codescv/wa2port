@@ -1,6 +1,7 @@
 import {
   formatSceneLabel,
   formatShortDate,
+  thumbnailToDataUrl,
   useAppStore,
   useStrings,
   useViewport,
@@ -49,15 +50,8 @@ function ConflictSideCard({
       ) : (
         <>
           <div className="wa2-conflict-thumb">
-            {side.thumbnailBase64 ? (
-              <img
-                src={
-                  side.thumbnailBase64.startsWith('data:')
-                    ? side.thumbnailBase64
-                    : `data:image/jpeg;base64,${side.thumbnailBase64}`
-                }
-                alt=""
-              />
+            {thumbnailToDataUrl(side.thumbnailBase64) ? (
+              <img src={thumbnailToDataUrl(side.thumbnailBase64)!} alt="" />
             ) : (
               <div className="wa2-save-thumb-empty" />
             )}

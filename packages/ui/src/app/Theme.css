@@ -942,6 +942,7 @@ textarea {
 
 .wa2-continue-thumb {
   width: 96px;
+  height: 54px;
   aspect-ratio: 16 / 9;
   border-radius: 6px;
   overflow: hidden;

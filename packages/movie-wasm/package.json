@@ -1,6 +1,6 @@
 {
   "name": "@wa2port/movie-wasm",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "WA2Port pure-TS ASF demuxer and decode-only FFmpeg/Vorbis WASM worker contracts.",
   "license": "MIT",
   "type": "module",
