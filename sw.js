@@ -4,7 +4,7 @@
 //   credentialed requests, or external API calls.
 // - Applies updates automatically on next launch (intentionally does NOT call skipWaiting()).
 
-const CACHE_VERSION = '2.0.0';
+const CACHE_VERSION = '2.0.1';
 const CACHE_NAME = `wa2port-shell-v${CACHE_VERSION}`;
 const SHELL_EXT_RE = /\.(?:html|js|mjs|css|wasm|json|webmanifest|png|svg|ico|woff2?)$/i;
 const NEVER_CACHE_RE = /\.(?:pak|wa2ai|mp4|ogg|wav)$/i;
