@@ -22,11 +22,20 @@ const EXPECTED_WA2_NATIVE_METHODS = [
 ];
 
 describe('@wa2port/host-ios config & Swift bridge parity', () => {
-  it('configures WA2Port.xcconfig and Info.plist OAuth scheme for 2.0.0 / 200 / iOS 17.0+', () => {
+  it('configures WA2Port.xcconfig in lockstep with package.json & build.gradle and Info.plist OAuth scheme for iOS 17.0+', () => {
     expect(HOST_IOS_BUNDLE_ID).toBe('com.wa2port.ios');
+    const pkg = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8'),
+    ) as { version: string };
+    const gradle = readFileSync(
+      resolve(import.meta.dirname, '../../host-android/android/app/build.gradle'),
+      'utf8',
+    );
+    const versionCodeMatch = /versionCode\s+(\d+)/.exec(gradle);
+    expect(versionCodeMatch).not.toBeNull();
     const xc = readFileSync(resolve(import.meta.dirname, '../Config/WA2Port.xcconfig'), 'utf8');
-    expect(xc).toContain('MARKETING_VERSION = 2.0.0');
-    expect(xc).toContain('CURRENT_PROJECT_VERSION = 200');
+    expect(xc).toContain(`MARKETING_VERSION = ${pkg.version}`);
+    expect(xc).toContain(`CURRENT_PROJECT_VERSION = ${versionCodeMatch![1]}`);
     expect(xc).toContain('PRODUCT_BUNDLE_IDENTIFIER = com.wa2port.ios');
     expect(xc).toContain('IPHONEOS_DEPLOYMENT_TARGET = 17.0');
     expect(xc.trimEnd().endsWith('#include? "Signing.local.xcconfig"')).toBe(true);

@@ -70,7 +70,9 @@ export function OfflinePackSettingsCard() {
             />
           </div>
           <p className="wa2-muted">
-            {mb(state.downloadedBytes)} MB / {mb(state.totalBytes)} MB
+            {state.totalBytes > 0
+              ? `${mb(state.downloadedBytes)} MB / ${mb(state.totalBytes)} MB`
+              : `${mb(state.downloadedBytes)} MB`}
           </p>
         </>
       )}
@@ -144,7 +146,8 @@ export function OfflinePackSettingsCard() {
             {!isWeb && (
               <MenuButton
                 title={
-                  state.kind === 'not-installed' && state.partialBytes > 0
+                  (state.kind === 'not-installed' && state.partialBytes > 0) ||
+                  (state.kind === 'error' && state.resumableBytes > 0)
                     ? strings.packResumeBtn
                     : strings.packDownloadBtn
                 }
@@ -176,12 +179,16 @@ export function OfflinePackOfferCard() {
   const platform = useAppStore((s) => s.runtime.platform.capabilities.platform);
   const state = useAppStore((s) => s.offlinePack);
   const downloadOfflinePack = useAppStore((s) => s.downloadOfflinePack);
+  const cancelOfflinePackDownload = useAppStore((s) => s.cancelOfflinePackDownload);
   const importLocalOfflinePack = useAppStore((s) => s.importLocalOfflinePack);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   if (state.kind === 'installed') return null;
 
   const isWeb = platform === 'web';
+  const hasResume =
+    (state.kind === 'not-installed' && state.partialBytes > 0) ||
+    (state.kind === 'error' && state.resumableBytes > 0);
 
   return (
     <div className="wa2-card wa2-pack-offer" data-testid="offline-pack-offer">
@@ -189,7 +196,36 @@ export function OfflinePackOfferCard() {
         <IconPackage size={16} />
         <span className="wa2-card-title">{strings.packOfferTitle}</span>
       </div>
-      <p className="wa2-muted">{strings.packOfferDesc}</p>
+      {state.kind === 'downloading' ? (
+        <>
+          <p className="wa2-status-accent">{strings.packDownloading}</p>
+          <div className="wa2-progress-bar">
+            <div
+              className="wa2-progress-fill"
+              style={{
+                width:
+                  state.totalBytes > 0
+                    ? `${Math.min(100, Math.round((state.downloadedBytes / state.totalBytes) * 100))}%`
+                    : '30%',
+              }}
+            />
+          </div>
+          <p className="wa2-muted">
+            {state.totalBytes > 0
+              ? `${mb(state.downloadedBytes)} MB / ${mb(state.totalBytes)} MB`
+              : `${mb(state.downloadedBytes)} MB`}
+          </p>
+        </>
+      ) : (
+        <>
+          <p className="wa2-muted">{strings.packOfferDesc}</p>
+          {state.kind === 'error' && (
+            <p className="wa2-status-err">
+              <IconWarning size={14} /> {state.message}
+            </p>
+          )}
+        </>
+      )}
       <input
         ref={fileInputRef}
         type="file"
@@ -202,22 +238,28 @@ export function OfflinePackOfferCard() {
         }}
       />
       <div className="wa2-btn-row">
-        {!isWeb && (
-          <MenuButton
-            title={strings.packDownloadBtn}
-            icon={<IconDownload size={14} />}
-            primary
-            compact
-            onClick={() => void downloadOfflinePack()}
-          />
+        {state.kind === 'downloading' ? (
+          <MenuButton title={strings.commonCancel} compact onClick={cancelOfflinePackDownload} />
+        ) : (
+          <>
+            {!isWeb && (
+              <MenuButton
+                title={hasResume ? strings.packResumeBtn : strings.packDownloadBtn}
+                icon={<IconDownload size={14} />}
+                primary
+                compact
+                onClick={() => void downloadOfflinePack()}
+              />
+            )}
+            <MenuButton
+              title={strings.packImportLocalBtn}
+              icon={<IconUpload size={14} />}
+              primary={isWeb}
+              compact
+              onClick={() => fileInputRef.current?.click()}
+            />
+          </>
         )}
-        <MenuButton
-          title={strings.packImportLocalBtn}
-          icon={<IconUpload size={14} />}
-          primary={isWeb}
-          compact
-          onClick={() => fileInputRef.current?.click()}
-        />
       </div>
     </div>
   );

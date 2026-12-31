@@ -48,6 +48,17 @@ export function createMockPlatformServices(
     async readBinaryFile(relPath: string): Promise<Uint8Array | null> {
       return files.get(relPath)?.data ?? null;
     },
+    async openBinaryRangeSource(relPath: string) {
+      const data = files.get(relPath)?.data;
+      if (!data || data.byteLength === 0) return null;
+      return {
+        size: data.byteLength,
+        read: async (offset: number, length: number) =>
+          data.subarray(offset, Math.min(data.byteLength, offset + length)),
+        readSync: (offset: number, length: number) =>
+          data.subarray(offset, Math.min(data.byteLength, offset + length)),
+      };
+    },
     async writeBinaryFileAtomic(relPath: string, data: Uint8Array): Promise<void> {
       files.set(relPath, { data: new Uint8Array(data), mtimeMs: Date.now() });
     },

@@ -401,6 +401,117 @@ final class Wa2AssetRangeHandler {
     }
 
     /**
+     * Resolves a {@code /_capacitor_file_<path>} request strictly inside canonical {@code filesDir}
+     * minus {@code vibe_ota} for range serving. Returns {@code null} when not a local file path or
+     * when confinement fails.
+     */
+    @Nullable
+    static File resolveLocalDataFileForRange(
+        @Nullable File filesDir,
+        @Nullable String encodedPath,
+        @Nullable String decodedPath
+    ) {
+        if (filesDir == null) return null;
+        String raw = encodedPath != null ? encodedPath : "";
+        String dec = decodedPath != null ? decodedPath : Wa2FileAccessGuard.lenientPercentDecode(raw);
+        String lenientRaw = Wa2FileAccessGuard.lenientPercentDecode(raw);
+        if (Wa2FileAccessGuard.hasUnsafePathSyntax(raw)
+            || Wa2FileAccessGuard.hasUnsafePathSyntax(dec)
+            || Wa2FileAccessGuard.hasUnsafePathSyntax(lenientRaw)) {
+            return null;
+        }
+        if (!raw.toLowerCase(Locale.ROOT).startsWith(Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX)
+            || !dec.toLowerCase(Locale.ROOT).startsWith(Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX)) {
+            return null;
+        }
+        String subPath = dec.substring(Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX.length());
+        if (!subPath.startsWith("/")) {
+            return null;
+        }
+        return Wa2FileAccessGuard.resolveFilesystemPath(filesDir, null, subPath, false, false);
+    }
+
+    /**
+     * Serves explicit byte-range requests ({@code ?start=&end=} or {@code Range:}) against already
+     * confinement-approved {@code /_capacitor_file_<filesDir>/...} files (such as the 36 MB offline
+     * AI pack {@code ai_pack/wa2-ai-pack-v1.wa2ai}) via 64-bit {@link FileChannel} seeking instead
+     * of Capacitor's non-seeking {@code WebViewLocalServer} stream.
+     *
+     * <p>Returns {@code null} when the request is not a range-addressed {@code /_capacitor_file_}
+     * request so standard requests continue through Capacitor's local server unchanged.
+     */
+    @Nullable
+    static WebResourceResponse handleLocalDataFileRange(Context context, WebResourceRequest request) {
+        if (request == null || request.getUrl() == null) return null;
+        if (request.isForMainFrame()) {
+            return null;
+        }
+        if (findHeaderCaseInsensitive(request.getRequestHeaders(), "Upgrade-Insecure-Requests") != null) {
+            return null;
+        }
+        Uri url = request.getUrl();
+        String encodedPath = url.getEncodedPath();
+        String decodedPath = url.getPath();
+        String rangeHeader = resolveEffectiveRangeHeader(
+            findHeaderCaseInsensitive(request.getRequestHeaders(), "Range"),
+            url.getQueryParameter("start"),
+            url.getQueryParameter("end")
+        );
+        if (rangeHeader == null) {
+            return null;
+        }
+        File target = resolveLocalDataFileForRange(context.getFilesDir(), encodedPath, decodedPath);
+        if (target == null) {
+            return null;
+        }
+        String method = request.getMethod() != null ? request.getMethod().toUpperCase(Locale.ROOT) : "GET";
+        if (!"GET".equals(method) && !"HEAD".equals(method)) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Allow", "GET, HEAD");
+            headers.put("Cache-Control", "no-store");
+            headers.put("Content-Security-Policy", "sandbox; frame-ancestors 'none'");
+            headers.put("X-Content-Type-Options", "nosniff");
+            return new WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                405,
+                "Method Not Allowed",
+                headers,
+                new ByteArrayInputStream("Method Not Allowed".getBytes(StandardCharsets.UTF_8))
+            );
+        }
+        if (!target.exists() || !target.isFile()) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "no-store");
+            headers.put("Content-Security-Policy", "sandbox; frame-ancestors 'none'");
+            headers.put("X-Content-Type-Options", "nosniff");
+            return new WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                404,
+                "Not Found",
+                headers,
+                new ByteArrayInputStream("Not Found".getBytes(StandardCharsets.UTF_8))
+            );
+        }
+        return serveLocalDataFileRange(target, method, rangeHeader);
+    }
+
+    static WebResourceResponse serveLocalDataFileRange(
+        File file,
+        String method,
+        @Nullable String rangeHeader
+    ) {
+        WebResourceResponse resp = serveFileRange(file, method, rangeHeader);
+        Map<String, String> existing = resp.getResponseHeaders();
+        Map<String, String> headers = existing != null ? new HashMap<>(existing) : new HashMap<>();
+        headers.put("Content-Security-Policy", "sandbox; frame-ancestors 'none'");
+        headers.put("X-Content-Type-Options", "nosniff");
+        resp.setResponseHeaders(headers);
+        return resp;
+    }
+
+    /**
      * Resolves an effective {@code Range: bytes=...} header, falling back to query-param
      * {@code ?start=<n>&end=<m>} when no {@code Range:} header is present on the wire.
      *

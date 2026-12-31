@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_SETTINGS_V2,
@@ -7,9 +9,12 @@ import {
 } from './index.js';
 
 describe('@wa2port/platform contracts', () => {
-  it('matches v2.0.0 build 200 and Android Settings.kt defaults verbatim', () => {
-    expect(WA2_APP_VERSION).toBe('2.0.0');
-    expect(WA2_BUILD_NUMBER).toBe(200);
+  it('matches package.json version, build number >= 200, and Android Settings.kt defaults verbatim', () => {
+    const pkg = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8'),
+    ) as { version: string };
+    expect(WA2_APP_VERSION).toBe(pkg.version);
+    expect(WA2_BUILD_NUMBER).toBeGreaterThanOrEqual(200);
     expect(DEFAULT_SETTINGS_V2.textSpeed).toBe(45);
     expect(DEFAULT_SETTINGS_V2.autoDelayMs).toBe(1500);
     expect(DEFAULT_SETTINGS_V2.bgmVolume).toBe(70);

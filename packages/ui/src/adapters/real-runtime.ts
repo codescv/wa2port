@@ -1,5 +1,7 @@
 import {
   AiClient,
+  AiPackDownloader,
+  AiPackEndpointConfig,
   AiPersonas,
   BgmGallery,
   BilingualTextDecoder,
@@ -20,11 +22,13 @@ import {
   memoryPackSource,
   saveDataFromJson,
   saveDataToJson,
+  type AiPackRemoteInfo,
   type AiProviderSettings,
   type ChoiceOption,
   type DialogueLine,
   type EngineEvent,
   type LineRef,
+  type PackByteSource,
   type ResourceSource,
   type RichText,
   type SaveData,
@@ -78,7 +82,10 @@ import { MovieController } from './movie-controller.js';
 import {
   AUTO_SLOT as UI_AUTO_SLOT,
   QUICK_SLOT as UI_QUICK_SLOT,
+  extractAiSentenceFromRich,
+  extractOfficialCnFromRich,
   extractPlainTextFromRich,
+  extractSpeakerFromRich,
   type AiBreakdownData,
   type AiTestResult,
   type BgmTrackItem,
@@ -439,7 +446,7 @@ function explanationToBreakdownData(
   return {
     lineKey: `${line.ref.scene}:${line.ref.token}`,
     jpText: expl.sentence,
-    cnText: expl.officialCnTranslation ?? (extractPlainTextFromRich(line.cn) || null),
+    cnText: expl.officialCnTranslation ?? extractOfficialCnFromRich(line.cn),
     speakerJp: expl.speakerJp,
     speakerCn: expl.speakerCn,
     ruby: expl.ruby.map((r) => ({
@@ -559,6 +566,12 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
   let glyphAtlas: GlyphAtlasText | null = null;
   let rawEngine: Wa2Engine | null = null;
   let offlinePack: OfflineAiPack | null = null;
+  let offlinePackLastError: string | null = null;
+  let packOpGen = 0;
+  let pendingPackDelete: Promise<void> = Promise.resolve();
+
+  const OFFLINE_PACK_PART_REL_PATH = `${WEB_OFFLINE_AI_PACK_REL_PATH}.part`;
+  const OFFLINE_PACK_ETAG_REL_PATH = `${WEB_OFFLINE_AI_PACK_REL_PATH}.part.etag`;
 
   let cgCatalog: readonly CgCardEntry[] = [];
   let bgmCatalog: readonly BgmTrackItem[] = buildRealBgmCatalog(null);
@@ -1034,15 +1047,131 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
     };
   };
 
+  const getOfflinePackPartialBytes = async (): Promise<number> => {
+    if (typeof platform.statFile !== 'function') return 0;
+    const partStat = await platform.statFile(OFFLINE_PACK_PART_REL_PATH).catch(() => null);
+    return partStat && partStat.size > 0 ? partStat.size : 0;
+  };
+
+  const validateOpenedPack = async (pack: OfflineAiPack, checkBlocks: boolean): Promise<void> => {
+    if (pack.entryCount <= 0) {
+      throw new Error(Wa2I18n.s.errPackEmpty);
+    }
+    if (checkBlocks) {
+      if ((await pack.entry(0)) === null) {
+        throw new Error(Wa2I18n.s.errPackCorruptFirstBlock);
+      }
+      if ((await pack.entry(pack.entryCount - 1)) === null) {
+        throw new Error(Wa2I18n.s.errPackCorruptLastBlock);
+      }
+    }
+  };
+
+  const openOfflinePackFromPlatform = async (checkBlocks: boolean): Promise<OfflineAiPack | null> => {
+    let source: PackByteSource | null = null;
+    if (typeof platform.openBinaryRangeSource === 'function') {
+      source = await platform.openBinaryRangeSource(WEB_OFFLINE_AI_PACK_REL_PATH);
+    } else {
+      const bytes = await platform.readBinaryFile(WEB_OFFLINE_AI_PACK_REL_PATH);
+      if (bytes && bytes.byteLength > 0) {
+        source = memoryPackSource(bytes);
+      }
+    }
+    if (!source || source.size <= 0) return null;
+    const opened = await OfflineAiPack.open(source);
+    try {
+      await validateOpenedPack(opened, checkBlocks);
+    } catch (err) {
+      opened.close();
+      throw err;
+    }
+    return opened;
+  };
+
+  const resolveRemoteAiPackInfo = async (signal?: AbortSignal): Promise<AiPackRemoteInfo> => {
+    const endpoint = new AiPackEndpointConfig();
+    const apiUrl = endpoint.resolvedApiUrl();
+    try {
+      const res = await platform.http.send(
+        {
+          method: 'GET',
+          url: apiUrl,
+          headers: {
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'wa2port-aipack',
+          },
+          followRedirects: true,
+          timeoutMs: 15_000,
+          maxResponseBytes: AiPackDownloader.MAX_JSON_BYTES,
+        },
+        signal,
+      );
+      if (res.status >= 200 && res.status <= 299) {
+        const info = AiPackDownloader.parseRelease(res.bodyText, endpoint.assetName);
+        if (info) {
+          return { ...info, downloadUrl: endpoint.route(info.downloadUrl) };
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      // Fall through to the fixed GitHub Release asset URL when API is rate-limited or unreachable.
+    }
+    return {
+      tag: AiPackEndpointConfig.TAG,
+      assetName: endpoint.assetName,
+      downloadUrl: endpoint.resolvedAssetUrl(),
+      sizeBytes: -1,
+      sha256: null,
+      updatedAt: null,
+      fromFallback: true,
+    };
+  };
+
+  const fetchRemoteAiPackSha256 = async (
+    downloadUrl: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> => {
+    try {
+      const res = await platform.http.send(
+        {
+          method: 'GET',
+          url: `${downloadUrl}${AiPackEndpointConfig.SHA256_SUFFIX}`,
+          headers: {
+            Accept: 'text/plain',
+            'User-Agent': 'wa2port-aipack',
+          },
+          followRedirects: true,
+          timeoutMs: 15_000,
+          maxResponseBytes: 4096,
+        },
+        signal,
+      );
+      if (res.status !== 200) return null;
+      return AiPackDownloader.parseSidecar(res.bodyText);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return null;
+    }
+  };
+
   const loadOfflinePackIfPresent = async (): Promise<OfflinePackUiState> => {
     try {
       const st = await platform.statFile(WEB_OFFLINE_AI_PACK_REL_PATH);
-      if (!st || st.size <= 0) return { kind: 'not-installed', partialBytes: 0 };
-      const bytes = await platform.readBinaryFile(WEB_OFFLINE_AI_PACK_REL_PATH);
-      if (!bytes || bytes.byteLength === 0) return { kind: 'not-installed', partialBytes: 0 };
+      if (!st || st.size <= 0) {
+        const partialBytes = await getOfflinePackPartialBytes();
+        return { kind: 'not-installed', partialBytes };
+      }
+      const opened = await openOfflinePackFromPlatform(false);
+      if (!opened) {
+        const partialBytes = await getOfflinePackPartialBytes();
+        return { kind: 'not-installed', partialBytes };
+      }
       offlinePack?.close();
-      offlinePack = await OfflineAiPack.open(memoryPackSource(bytes));
-      const stats = offlinePack.stats;
+      offlinePack = opened;
+      offlinePackLastError = null;
+      lastDecodedLineVersion = -1;
+      const stats = opened.stats;
       return {
         kind: 'installed',
         sceneCount: stats.sceneCount,
@@ -1050,8 +1179,12 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
         fileBytes: stats.fileBytes,
         source: platform.capabilities.platform === 'web' ? 'local-import' : 'download',
       };
-    } catch {
-      return { kind: 'not-installed', partialBytes: 0 };
+    } catch (err) {
+      offlinePack?.close();
+      offlinePack = null;
+      offlinePackLastError = err instanceof Error ? err.message : String(err);
+      const partialBytes = await getOfflinePackPartialBytes();
+      return { kind: 'not-installed', partialBytes };
     }
   };
 
@@ -1122,10 +1255,11 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
       currentSettings = activeSettings;
       currentSecrets = activeSecrets;
 
-      const jpText = extractPlainTextFromRich(line.jp);
-      const cnText = extractPlainTextFromRich(line.cn) || null;
-      const speakerJp = extractPlainTextFromRich(line.speakerJp) || null;
-      const speakerCn = extractPlainTextFromRich(line.speakerCn) || null;
+      const extractedJp = extractAiSentenceFromRich(line.jp);
+      const jpText = extractedJp.text;
+      const cnText = extractOfficialCnFromRich(line.cn);
+      const speakerJp = extractSpeakerFromRich(line.speakerJp);
+      const speakerCn = extractSpeakerFromRich(line.speakerCn);
       const persona = AiPersonas.resolve(
         opts.personaId,
         activeSettings.aiCustomPersonaName,
@@ -1138,6 +1272,7 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
         speakerCn,
         officialCnTranslation: cnText,
         sceneHint: line.ref.scene,
+        scriptRuby: extractedJp.scriptRuby,
         persona,
         force: opts.forceOnline ?? false,
       };
@@ -1152,19 +1287,9 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
 
       const providerSettings = buildAiProviderSettings(activeSettings, activeSecrets);
       const client = new AiClient(() => providerSettings, platform.http);
-      try {
-        const expl = await client.explainSentence(req, null);
-        lastExplanationByKey.set(`${line.ref.scene}:${line.ref.token}`, expl);
-        return explanationToBreakdownData(expl, line, 'online');
-      } catch (err) {
-        // When no online API key is configured, show clean OfflineExplainer breakdown if online wasn't forced.
-        if (!opts.forceOnline) {
-          const fallback = OfflineExplainer.build(req, Date.now());
-          lastExplanationByKey.set(`${line.ref.scene}:${line.ref.token}`, fallback);
-          return explanationToBreakdownData(fallback, line, 'offline-pack');
-        }
-        throw err;
-      }
+      const expl = await client.explainSentence(req, null);
+      lastExplanationByKey.set(`${line.ref.scene}:${line.ref.token}`, expl);
+      return explanationToBreakdownData(expl, line, 'online');
     },
 
     async askFollowUp(question, data, personaId, opts): Promise<string> {
@@ -1382,18 +1507,164 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
       return persistenceChain;
     },
 
-    async importOfflinePackFile(file: File): Promise<OfflinePackUiState> {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const opened = await OfflineAiPack.open(memoryPackSource(bytes));
-      const maybeWeb = platform as Partial<WebPlatformServices>;
-      if (typeof maybeWeb.importLocalAiPack === 'function') {
-        await maybeWeb.importLocalAiPack(file);
-      } else {
-        await platform.writeBinaryFileAtomic(WEB_OFFLINE_AI_PACK_REL_PATH, bytes);
+    async downloadOfflinePackFile(opts): Promise<OfflinePackUiState> {
+      const signal = opts?.signal;
+      const onProgress = opts?.onProgress;
+      if (signal?.aborted) {
+        throw new DOMException('Download cancelled', 'AbortError');
       }
+      const myOpGen = ++packOpGen;
+      // Wait for any in-flight deleteOfflinePackFile() IPCs to settle before creating a new .part file.
+      await pendingPackDelete;
+      if (signal?.aborted || myOpGen !== packOpGen) {
+        throw new DOMException('Download cancelled', 'AbortError');
+      }
+      offlinePackLastError = null;
+      try {
+        const info = await resolveRemoteAiPackInfo(signal);
+        if (signal?.aborted || myOpGen !== packOpGen) {
+          throw new DOMException('Download cancelled', 'AbortError');
+        }
+        const sha256 = info.sha256 ?? (await fetchRemoteAiPackSha256(info.downloadUrl, signal));
+        if (signal?.aborted || myOpGen !== packOpGen) {
+          throw new DOMException('Download cancelled', 'AbortError');
+        }
+
+        let existingPartBytes = await getOfflinePackPartialBytes();
+        if (info.sizeBytes > 0 && existingPartBytes > info.sizeBytes) {
+          await platform.deleteFile(OFFLINE_PACK_PART_REL_PATH).catch(() => {});
+          await platform.deleteFile(OFFLINE_PACK_ETAG_REL_PATH).catch(() => {});
+          existingPartBytes = 0;
+        }
+        onProgress?.(existingPartBytes, info.sizeBytes > 0 ? info.sizeBytes : 0);
+
+        await platform.downloadFileWithResume({
+          transferId: 'offline-ai-pack',
+          url: info.downloadUrl,
+          destRelPath: WEB_OFFLINE_AI_PACK_REL_PATH,
+          ...(info.sizeBytes > 0 ? { expectedSize: info.sizeBytes } : {}),
+          ...(sha256 ? { sha256 } : {}),
+          headers: {
+            Accept: 'application/octet-stream',
+            'User-Agent': 'wa2port-aipack',
+          },
+          ...(onProgress ? { onProgress } : {}),
+          ...(signal ? { signal } : {}),
+        });
+
+        if (signal?.aborted || myOpGen !== packOpGen) {
+          throw new DOMException('Download cancelled', 'AbortError');
+        }
+
+        let opened: OfflineAiPack | null = null;
+        try {
+          opened = await openOfflinePackFromPlatform(true);
+          if (!opened) {
+            throw new Error(Wa2I18n.s.errPackDownloadMissing);
+          }
+        } catch (validateErr) {
+          // Only delete the downloaded pack if this operation is still current (never wipe a concurrent import).
+          if (!signal?.aborted && myOpGen === packOpGen) {
+            await platform.deleteFile(WEB_OFFLINE_AI_PACK_REL_PATH).catch(() => {});
+          }
+          throw validateErr;
+        }
+
+        if (signal?.aborted || myOpGen !== packOpGen) {
+          opened.close();
+          throw new DOMException('Download cancelled', 'AbortError');
+        }
+
+        offlinePack?.close();
+        offlinePack = opened;
+        offlinePackLastError = null;
+        lastDecodedLineVersion = -1;
+        const stats = opened.stats;
+        return {
+          kind: 'installed',
+          sceneCount: stats.sceneCount,
+          lineCount: stats.occurrenceCount,
+          fileBytes: stats.fileBytes,
+          source: 'download',
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Defensively discard corrupt .part/.part.etag on SHA-256 / size mismatch (also covers older v2.0.0 OTA shells).
+        if (!signal?.aborted && myOpGen === packOpGen && /sha-?256|digest|mismatch|corrupt/i.test(msg)) {
+          await platform.deleteFile(OFFLINE_PACK_PART_REL_PATH).catch(() => {});
+          await platform.deleteFile(OFFLINE_PACK_ETAG_REL_PATH).catch(() => {});
+        }
+        if (!signal?.aborted && myOpGen === packOpGen) {
+          offlinePackLastError = msg;
+        }
+        throw err;
+      }
+    },
+
+    getOfflinePackPartialBytes,
+
+    async importOfflinePackFile(file: File): Promise<OfflinePackUiState> {
+      const myOpGen = ++packOpGen;
+      await pendingPackDelete;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let validated: OfflineAiPack | null = null;
+      try {
+        validated = await OfflineAiPack.open(memoryPackSource(bytes));
+        await validateOpenedPack(validated, true);
+      } catch (err) {
+        validated?.close();
+        if (!offlinePack || offlinePack.isClosed) {
+          offlinePackLastError = err instanceof Error ? err.message : String(err);
+        }
+        throw err;
+      }
+
+      if (myOpGen !== packOpGen) {
+        validated.close();
+        throw new DOMException('Import superseded', 'AbortError');
+      }
+
+      try {
+        const maybeWeb = platform as Partial<WebPlatformServices>;
+        if (typeof maybeWeb.importLocalAiPack === 'function') {
+          await maybeWeb.importLocalAiPack(file);
+        } else {
+          await platform.writeBinaryFileAtomic(WEB_OFFLINE_AI_PACK_REL_PATH, bytes);
+        }
+        await platform.deleteFile(OFFLINE_PACK_PART_REL_PATH).catch(() => {});
+        await platform.deleteFile(OFFLINE_PACK_ETAG_REL_PATH).catch(() => {});
+      } catch (err) {
+        validated.close();
+        if (!offlinePack || offlinePack.isClosed) {
+          offlinePackLastError = err instanceof Error ? err.message : String(err);
+        }
+        throw err;
+      }
+
+      if (myOpGen !== packOpGen) {
+        validated.close();
+        throw new DOMException('Import superseded', 'AbortError');
+      }
+
+      let activePack: OfflineAiPack = validated;
+      if (typeof platform.openBinaryRangeSource === 'function') {
+        const reopened = await openOfflinePackFromPlatform(false).catch(() => null);
+        if (myOpGen !== packOpGen) {
+          reopened?.close();
+          validated.close();
+          throw new DOMException('Import superseded', 'AbortError');
+        }
+        if (reopened) {
+          validated.close();
+          activePack = reopened;
+        }
+      }
+
       offlinePack?.close();
-      offlinePack = opened;
-      const stats = opened.stats;
+      offlinePack = activePack;
+      offlinePackLastError = null;
+      lastDecodedLineVersion = -1;
+      const stats = activePack.stats;
       return {
         kind: 'installed',
         sceneCount: stats.sceneCount,
@@ -1404,9 +1675,18 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
     },
 
     async deleteOfflinePackFile(): Promise<void> {
+      packOpGen += 1;
       offlinePack?.close();
       offlinePack = null;
-      await platform.deleteFile(WEB_OFFLINE_AI_PACK_REL_PATH).catch(() => {});
+      offlinePackLastError = null;
+      lastDecodedLineVersion = -1;
+      const task = pendingPackDelete.then(async () => {
+        await platform.deleteFile(WEB_OFFLINE_AI_PACK_REL_PATH).catch(() => {});
+        await platform.deleteFile(OFFLINE_PACK_PART_REL_PATH).catch(() => {});
+        await platform.deleteFile(OFFLINE_PACK_ETAG_REL_PATH).catch(() => {});
+      });
+      pendingPackDelete = task.catch(() => {});
+      return task;
     },
 
     resolveBgmPlayEvent(slotNumber: number): EngineEvent | null {
@@ -1435,6 +1715,10 @@ export function createRealUiRuntime(platform: PlatformServices): Wa2UiRuntime {
         glyphAtlasReady: glyphAtlas !== null,
         furiganaEntries: FuriganaPack.shared.entryCount,
         cnCells: CnCellTable.shared.size,
+        offlinePackLoaded: offlinePack !== null && !offlinePack.isClosed,
+        offlinePackEntries: offlinePack?.entryCount ?? 0,
+        offlinePackScenes: offlinePack?.stats.sceneCount ?? 0,
+        offlinePackLastError,
       };
     },
 

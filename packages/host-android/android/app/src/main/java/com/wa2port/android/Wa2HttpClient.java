@@ -200,7 +200,16 @@ final class Wa2HttpClient {
         if (resume && expectedSize > 0L && existingBytes == expectedSize) {
             if (hasExpectedSha) {
                 String sha = hashFileSha256(partFile);
-                verifyDigestIfExpected(sha, expectedSha256);
+                try {
+                    verifyDigestIfExpected(sha, expectedSha256);
+                } catch (SecurityException digestErr) {
+                    // Discard corrupt complete .part so retries start cleanly instead of looping forever.
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    etagFile.delete();
+                    throw digestErr;
+                }
                 Wa2FileAccessGuard.moveReplaceExisting(partFile, destFile);
                 //noinspection ResultOfMethodCallIgnored
                 etagFile.delete();
@@ -369,7 +378,16 @@ final class Wa2HttpClient {
                 throw new IOException("Incomplete download (" + written + " of " + expectedSize + " bytes)");
             }
             String actualSha = ApkUpdaterSupport.bytesToHexLower(md.digest());
-            verifyDigestIfExpected(actualSha, expectedSha256);
+            try {
+                verifyDigestIfExpected(actualSha, expectedSha256);
+            } catch (SecurityException digestErr) {
+                // Discard corrupt .part on SHA-256 mismatch so next retry starts fresh.
+                //noinspection ResultOfMethodCallIgnored
+                partFile.delete();
+                //noinspection ResultOfMethodCallIgnored
+                etagFile.delete();
+                throw digestErr;
+            }
 
             Wa2FileAccessGuard.moveReplaceExisting(partFile, destFile);
             //noinspection ResultOfMethodCallIgnored

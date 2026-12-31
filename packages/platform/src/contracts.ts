@@ -17,8 +17,8 @@ import {
 } from '@wa2port/engine';
 import type { Yuv420Frame } from '@wa2port/movie-wasm';
 
-export const WA2_APP_VERSION = '2.0.0';
-export const WA2_BUILD_NUMBER = 200;
+export const WA2_APP_VERSION = '2.0.1';
+export const WA2_BUILD_NUMBER = 201;
 
 export const ANDROID_GOOGLE_CLIENT_ID =
   '304560912778-cnl01d27bu8jrunpdf5rjfuj3blh9v9a.apps.googleusercontent.com';
@@ -302,6 +302,12 @@ export interface PlatformCapabilities {
   readonly defaultGoogleClientId: string; // android/ios: existing ID; web: VITE_WA2_WEB_CLIENT_ID || ''
 }
 
+export interface BinaryRangeSource {
+  readonly size: number;
+  read(offset: number, length: number): Promise<Uint8Array>;
+  readSync?(offset: number, length: number): Uint8Array;
+}
+
 export interface PlatformServices {
   readonly capabilities: PlatformCapabilities;
   readonly appVersion: string; // "2.0.0"
@@ -311,6 +317,11 @@ export interface PlatformServices {
   readTextFile(relPath: string): Promise<string | null>;
   writeTextFileAtomic(relPath: string, content: string): Promise<void>;
   readBinaryFile(relPath: string): Promise<Uint8Array | null>;
+  /**
+   * Opens a random-access binary file under app data storage without copying multi-megabyte files
+   * across a Base64 bridge (used for `ai_pack/wa2-ai-pack-v1.wa2ai`).
+   */
+  openBinaryRangeSource?(relPath: string): Promise<BinaryRangeSource | null>;
   writeBinaryFileAtomic(relPath: string, data: Uint8Array): Promise<void>;
   deleteFile(relPath: string): Promise<void>;
   listFiles(relDir: string): Promise<string[]>;

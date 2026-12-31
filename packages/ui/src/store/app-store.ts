@@ -21,7 +21,10 @@ import {
   AUTO_SLOT,
   CONTINUABLE_SLOTS,
   QUICK_SLOT,
+  extractAiSentenceFromRich,
+  extractOfficialCnFromRich,
   extractPlainTextFromRich,
+  extractSpeakerFromRich,
   type AiBreakdownData,
   type AiBreakdownSessionState,
   type AiCacheStats,
@@ -46,6 +49,49 @@ import {
 import { TextScale, TEXT_SPEED_INSTANT, toggleJpBoth } from '../features/game/game-layout.js';
 import { MovieSkipGate } from '../features/game/movie-skip-gate.js';
 import { createStore, type UseBoundStore } from './create-store.js';
+
+function pickChunkIdForFocus(
+  chunks: readonly { readonly id: string; readonly startChar: number; readonly endChar: number }[],
+  focusCharIndex: number | null,
+): string | null {
+  if (chunks.length === 0) return null;
+  if (focusCharIndex !== null) {
+    const hit = chunks.find((c) => focusCharIndex >= c.startChar && focusCharIndex < c.endChar);
+    if (hit) return hit.id;
+  }
+  return chunks[0]!.id;
+}
+
+function mapAiErrorCode(err: unknown): 'NOT_CONFIGURED' | 'NETWORK' | 'TIMEOUT' | 'OTHER' {
+  const code = (err as { code?: string } | null)?.code;
+  if (code === 'NOT_CONFIGURED') return 'NOT_CONFIGURED';
+  if (code === 'TIMEOUT') return 'TIMEOUT';
+  if (code === 'NETWORK') return 'NETWORK';
+  return 'OTHER';
+}
+
+export function buildJsDiagnosticSummary(state: Pick<
+  Wa2AppState,
+  'runtime' | 'screen' | 'scene' | 'offlinePack' | 'aiBreakdown'
+>): string {
+  const platform = state.runtime.platform;
+  return JSON.stringify(
+    {
+      appVersion: platform.appVersion,
+      platform: platform.capabilities.platform,
+      screen: state.screen,
+      scene: state.scene,
+      offlinePack: state.offlinePack,
+      aiSource:
+        state.aiBreakdown?.status.kind === 'ready'
+          ? state.aiBreakdown.status.data.source
+          : state.aiBreakdown?.status.kind ?? null,
+      runtime: state.runtime.getDiagnostics?.() ?? null,
+    },
+    null,
+    2,
+  );
+}
 
 export type ScreenRoute = 'title' | 'assets' | 'game' | 'load' | 'cg' | 'bgm' | 'replay' | 'config';
 export type ConfigCategory = 'ALL' | 'TEXT_DISPLAY' | 'AUDIO' | 'CLOUD_SYNC' | 'AI' | 'UPDATE';
@@ -324,6 +370,10 @@ export function createWa2AppStore(
   let undoSeq = 0;
   let syncFbSeq = 0;
   let movieHintTimer: ReturnType<typeof setTimeout> | null = null;
+  let offlinePackDownloadAbort: AbortController | null = null;
+  let offlinePackDownloadGen = 0;
+  let aiBreakdownSessionGen = 0;
+  let aiBreakdownReqGen = 0;
 
   const shouldSeedDemo = opts.seedDemoSaves ?? !runtime.isRealRuntime;
   const initialSaves = shouldSeedDemo ? seedInitialSaves(runtime) : {};
@@ -1310,13 +1360,20 @@ export function createWa2AppStore(
       },
 
       async openAiBreakdown(line, focusCharIndex = null, isSample = false) {
+        const sessionGen = ++aiBreakdownSessionGen;
+        const reqGen = ++aiBreakdownReqGen;
         const key = `${line.ref.scene}:${line.ref.token}`;
-        const jpText = extractPlainTextFromRich(line.jp);
-        const cnText = extractPlainTextFromRich(line.cn) || null;
-        const speakerJp = extractPlainTextFromRich(line.speakerJp) || null;
-        const speakerCn = extractPlainTextFromRich(line.speakerCn) || null;
+        const jpText = extractAiSentenceFromRich(line.jp).text;
+        const cnText = extractOfficialCnFromRich(line.cn);
+        const speakerJp = extractSpeakerFromRich(line.speakerJp);
+        const speakerCn = extractSpeakerFromRich(line.speakerCn);
         const scriptRuby = richTextToRubyTokens(line.jp);
         const cached = get().settings.ai.cacheEnabled ? get().aiCache[key] : undefined;
+        const cachedData = cached
+          ? cached.source === 'offline-pack'
+            ? cached
+            : { ...cached, source: 'cached' as const }
+          : null;
 
         set({
           holdSkipping: false,
@@ -1330,16 +1387,16 @@ export function createWa2AppStore(
             speakerJp,
             speakerCn,
             scriptRuby,
-            status: cached ? { kind: 'ready', data: { ...cached, source: 'cached' } } : { kind: 'loading-skeleton' },
-            activeChunkId: cached?.chunks[0]?.id ?? null,
+            status: cachedData ? { kind: 'ready', data: cachedData } : { kind: 'loading-skeleton' },
+            activeChunkId: cachedData ? pickChunkIdForFocus(cachedData.chunks, focusCharIndex) : null,
             focusCharIndex,
             followUps: [],
             sendingFollowUp: false,
           },
-          aiPrefetchHitCount: cached ? get().aiPrefetchHitCount + 1 : get().aiPrefetchHitCount,
+          aiPrefetchHitCount: cachedData ? get().aiPrefetchHitCount + 1 : get().aiPrefetchHitCount,
         });
 
-        if (cached) return;
+        if (cachedData) return;
 
         try {
           const data = await runtime.explainLine(line, {
@@ -1349,27 +1406,27 @@ export function createWa2AppStore(
             aiSecrets: get().aiSecrets,
           });
           const cur = get().aiBreakdown;
-          if (!cur || `${cur.lineRef.scene}:${cur.lineRef.token}` !== key) return;
+          if (reqGen !== aiBreakdownReqGen || sessionGen !== aiBreakdownSessionGen || !cur) return;
           const nextCache = get().settings.ai.cacheEnabled ? { ...get().aiCache, [key]: data } : get().aiCache;
           const entries = Object.keys(nextCache).length;
           set({
             aiBreakdown: {
               ...cur,
               status: { kind: 'ready', data },
-              activeChunkId: data.chunks[0]?.id ?? null,
+              activeChunkId: pickChunkIdForFocus(data.chunks, cur.focusCharIndex),
             },
             aiCache: nextCache,
             aiCacheStats: { entries, bytes: entries * 2048 },
           });
         } catch (err) {
           const cur = get().aiBreakdown;
-          if (!cur) return;
+          if (reqGen !== aiBreakdownReqGen || sessionGen !== aiBreakdownSessionGen || !cur) return;
           set({
             aiBreakdown: {
               ...cur,
               status: {
                 kind: 'error',
-                code: 'NOT_CONFIGURED',
+                code: mapAiErrorCode(err),
                 message: err instanceof Error ? err.message : String(err),
               },
             },
@@ -1389,6 +1446,8 @@ export function createWa2AppStore(
       },
 
       closeAiBreakdown() {
+        aiBreakdownSessionGen += 1;
+        aiBreakdownReqGen += 1;
         set({ aiBreakdown: null });
       },
 
@@ -1413,6 +1472,11 @@ export function createWa2AppStore(
       async regenerateAiBreakdown() {
         const cur = get().aiBreakdown;
         if (!cur) return;
+        const sessionGen = aiBreakdownSessionGen;
+        const reqGen = ++aiBreakdownReqGen;
+        const key = `${cur.lineRef.scene}:${cur.lineRef.token}`;
+        const prevStatus = cur.status;
+        const prevActiveChunkId = cur.activeChunkId;
         const line = runtime.engine.resolve(cur.lineRef);
         set({
           aiBreakdown: {
@@ -1420,28 +1484,60 @@ export function createWa2AppStore(
             status: { kind: 'loading-skeleton' },
           },
         });
-        const data = await runtime.explainLine(line, {
-          forceOnline: true,
-          hasOfflinePack: get().offlinePack.kind === 'installed',
-          personaId: get().settings.aiPersonaId,
-          settings: get().settings,
-          aiSecrets: get().aiSecrets,
-        });
-        const latest = get().aiBreakdown;
-        if (!latest) return;
-        set({
-          aiBreakdown: {
-            ...latest,
-            status: { kind: 'ready', data },
-            activeChunkId: data.chunks[0]?.id ?? null,
-          },
-        });
+        try {
+          const data = await runtime.explainLine(line, {
+            forceOnline: true,
+            hasOfflinePack: get().offlinePack.kind === 'installed',
+            personaId: get().settings.aiPersonaId,
+            settings: get().settings,
+            aiSecrets: get().aiSecrets,
+          });
+          const latest = get().aiBreakdown;
+          if (reqGen !== aiBreakdownReqGen || sessionGen !== aiBreakdownSessionGen || !latest) return;
+          const nextCache = get().settings.ai.cacheEnabled ? { ...get().aiCache, [key]: data } : get().aiCache;
+          const entries = Object.keys(nextCache).length;
+          set({
+            aiBreakdown: {
+              ...latest,
+              status: { kind: 'ready', data },
+              activeChunkId: pickChunkIdForFocus(data.chunks, latest.focusCharIndex),
+            },
+            aiCache: nextCache,
+            aiCacheStats: { entries, bytes: entries * 2048 },
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const latest = get().aiBreakdown;
+          if (reqGen !== aiBreakdownReqGen || sessionGen !== aiBreakdownSessionGen || !latest) return;
+          if (prevStatus.kind === 'ready') {
+            set({
+              aiBreakdown: {
+                ...latest,
+                status: prevStatus,
+                activeChunkId: prevActiveChunkId,
+              },
+            });
+            get().showToast(message);
+          } else {
+            set({
+              aiBreakdown: {
+                ...latest,
+                status: {
+                  kind: 'error',
+                  code: mapAiErrorCode(err),
+                  message,
+                },
+              },
+            });
+          }
+        }
       },
 
       async sendAiFollowUp(question) {
         const trimmed = question.trim();
         const cur = get().aiBreakdown;
         if (!trimmed || !cur || cur.status.kind !== 'ready' || cur.sendingFollowUp) return;
+        const sessionGen = aiBreakdownSessionGen;
         const userMsg = { id: `u-${Date.now()}`, role: 'user' as const, text: trimmed, timestampMs: Date.now() };
         set({
           aiBreakdown: {
@@ -1450,22 +1546,35 @@ export function createWa2AppStore(
             sendingFollowUp: true,
           },
         });
-        const reply = await runtime.askFollowUp(trimmed, cur.status.data, get().settings.aiPersonaId, {
-          settings: get().settings,
-          aiSecrets: get().aiSecrets,
-        });
-        const latest = get().aiBreakdown;
-        if (!latest) return;
-        set({
-          aiBreakdown: {
-            ...latest,
-            followUps: [
-              ...latest.followUps,
-              { id: `a-${Date.now()}`, role: 'assistant', text: reply, timestampMs: Date.now() },
-            ],
-            sendingFollowUp: false,
-          },
-        });
+        try {
+          const reply = await runtime.askFollowUp(trimmed, cur.status.data, get().settings.aiPersonaId, {
+            settings: get().settings,
+            aiSecrets: get().aiSecrets,
+          });
+          const latest = get().aiBreakdown;
+          if (sessionGen !== aiBreakdownSessionGen || !latest) return;
+          set({
+            aiBreakdown: {
+              ...latest,
+              followUps: [
+                ...latest.followUps,
+                { id: `a-${Date.now()}`, role: 'assistant', text: reply, timestampMs: Date.now() },
+              ],
+              sendingFollowUp: false,
+            },
+          });
+        } catch (err) {
+          const latest = get().aiBreakdown;
+          if (sessionGen !== aiBreakdownSessionGen || !latest) return;
+          set({
+            aiBreakdown: {
+              ...latest,
+              followUps: latest.followUps.filter((m) => m.id !== userMsg.id),
+              sendingFollowUp: false,
+            },
+          });
+          get().showToast(err instanceof Error ? err.message : String(err));
+        }
       },
 
       async runStudyBurstPrefetch() {
@@ -1492,39 +1601,143 @@ export function createWa2AppStore(
       },
 
       async downloadOfflinePack() {
-        const total = 36_144_480;
-        set({ offlinePack: { kind: 'downloading', downloadedBytes: Math.round(total * 0.45), totalBytes: total } });
+        if (get().offlinePack.kind === 'downloading') return;
+        if (!runtime.downloadOfflinePackFile) {
+          const total = 36_144_480;
+          set({ offlinePack: { kind: 'downloading', downloadedBytes: Math.round(total * 0.45), totalBytes: total } });
+          set({
+            offlinePack: {
+              kind: 'installed',
+              sceneCount: 187,
+              lineCount: 48210,
+              fileBytes: total,
+              source: 'download',
+            },
+          });
+          return;
+        }
+        const gen = ++offlinePackDownloadGen;
+        const abort = new AbortController();
+        offlinePackDownloadAbort = abort;
+        const cur = get().offlinePack;
+        const initialBytes =
+          cur.kind === 'not-installed'
+            ? cur.partialBytes
+            : cur.kind === 'error'
+              ? cur.resumableBytes
+              : 0;
         set({
           offlinePack: {
-            kind: 'installed',
-            sceneCount: 187,
-            lineCount: 48210,
-            fileBytes: total,
-            source: 'download',
+            kind: 'downloading',
+            downloadedBytes: initialBytes,
+            totalBytes: 0,
           },
         });
+        try {
+          const installed = await runtime.downloadOfflinePackFile({
+            signal: abort.signal,
+            onProgress: (downloadedBytes, totalBytes) => {
+              if (gen !== offlinePackDownloadGen) return;
+              set({
+                offlinePack: {
+                  kind: 'downloading',
+                  downloadedBytes,
+                  totalBytes: Math.max(0, totalBytes),
+                },
+              });
+            },
+          });
+          if (gen !== offlinePackDownloadGen) return;
+          offlinePackDownloadAbort = null;
+          set({ offlinePack: installed });
+          const openSheet = get().aiBreakdown;
+          if (openSheet && openSheet.status.kind === 'error') {
+            const line = runtime.engine.resolve(openSheet.lineRef);
+            void get().openAiBreakdown(line, openSheet.focusCharIndex, openSheet.isSample);
+          }
+        } catch (err) {
+          if (offlinePackDownloadAbort === abort) {
+            offlinePackDownloadAbort = null;
+          }
+          if (gen !== offlinePackDownloadGen) return;
+          const curPack = get().offlinePack;
+          const fallbackBytes = curPack.kind === 'downloading' ? curPack.downloadedBytes : 0;
+          const partialBytes =
+            (await runtime.getOfflinePackPartialBytes?.().catch(() => null)) ?? fallbackBytes;
+          if (gen !== offlinePackDownloadGen) return;
+          const isAbort =
+            abort.signal.aborted ||
+            (err instanceof Error && (err.name === 'AbortError' || /cancel/i.test(err.message)));
+          if (isAbort) {
+            set({ offlinePack: { kind: 'not-installed', partialBytes } });
+            return;
+          }
+          set({
+            offlinePack: {
+              kind: 'error',
+              message: err instanceof Error ? err.message : String(err),
+              resumableBytes: partialBytes,
+            },
+          });
+        }
       },
 
       cancelOfflinePackDownload() {
-        set((s) => ({
-          offlinePack:
-            s.offlinePack.kind === 'downloading'
-              ? { kind: 'not-installed', partialBytes: s.offlinePack.downloadedBytes }
-              : s.offlinePack,
-        }));
+        offlinePackDownloadGen += 1;
+        const abort = offlinePackDownloadAbort;
+        offlinePackDownloadAbort = null;
+        abort?.abort();
+        const cur = get().offlinePack;
+        if (cur.kind === 'downloading') {
+          set({ offlinePack: { kind: 'not-installed', partialBytes: cur.downloadedBytes } });
+        }
+        if (runtime.getOfflinePackPartialBytes) {
+          const genAtCancel = offlinePackDownloadGen;
+          void runtime
+            .getOfflinePackPartialBytes()
+            .then((bytes) => {
+              if (genAtCancel !== offlinePackDownloadGen) return;
+              set((s) =>
+                s.offlinePack.kind === 'not-installed'
+                  ? { offlinePack: { kind: 'not-installed', partialBytes: bytes } }
+                  : s,
+              );
+            })
+            .catch(() => {});
+        }
       },
 
       async importLocalOfflinePack(file) {
+        const gen = ++offlinePackDownloadGen;
+        offlinePackDownloadAbort?.abort();
+        offlinePackDownloadAbort = null;
+        const prevPack = get().offlinePack;
         if (runtime.importOfflinePackFile) {
           try {
             const installed = await runtime.importOfflinePackFile(file);
+            if (gen !== offlinePackDownloadGen) return;
             set({ offlinePack: installed });
+            const openSheet = get().aiBreakdown;
+            if (openSheet && openSheet.status.kind === 'error') {
+              const line = runtime.engine.resolve(openSheet.lineRef);
+              void get().openAiBreakdown(line, openSheet.focusCharIndex, openSheet.isSample);
+            }
           } catch (err) {
+            if (gen !== offlinePackDownloadGen) return;
+            const message = err instanceof Error ? err.message : String(err);
+            // If a valid pack is already installed, keep it active instead of clobbering UI state.
+            if (prevPack.kind === 'installed') {
+              get().showToast(message);
+              return;
+            }
+            const resumableBytes =
+              (await runtime.getOfflinePackPartialBytes?.().catch(() => null)) ?? 0;
+            if (gen !== offlinePackDownloadGen) return;
             set({
               offlinePack: {
                 kind: 'error',
-                message: err instanceof Error ? err.message : String(err),
-                resumableBytes: 0,
+                message,
+                resumableBytes,
               },
             });
           }
@@ -1542,8 +1755,22 @@ export function createWa2AppStore(
       },
 
       deleteOfflinePack() {
+        offlinePackDownloadGen += 1;
+        offlinePackDownloadAbort?.abort();
+        offlinePackDownloadAbort = null;
         void runtime.deleteOfflinePackFile?.().catch(() => {});
-        set({ offlinePack: { kind: 'not-installed', partialBytes: 0 } });
+        set((s) => {
+          const nextCache: Record<string, AiBreakdownData> = {};
+          for (const [k, v] of Object.entries(s.aiCache)) {
+            if (v.source !== 'offline-pack') nextCache[k] = v;
+          }
+          const entries = Object.keys(nextCache).length;
+          return {
+            offlinePack: { kind: 'not-installed', partialBytes: 0 },
+            aiCache: nextCache,
+            aiCacheStats: { entries, bytes: entries * 2048 },
+          };
+        });
       },
 
       selectSyncProvider(provider) {
@@ -1892,12 +2119,14 @@ export function createWa2AppStore(
 
       async openFeedback() {
         if (runtime.platform.capabilities.supportsNativeFeedbackSheet) {
-          const log = await runtime.platform.collectDiagnosticLog(10).catch(() => '');
+          // iOS native feedback sheet collects VibeDiagnosticLog itself and embeds `diagnosticLog`
+          // as the WEB/JS section; pass compact JS runtime diagnostics instead of duplicating native logs.
+          const jsSummary = buildJsDiagnosticSummary(get());
           await runtime.platform.submitFeedback({
             to: get().settings.agentFeedbackEmail,
             subject: `wa2port: [v${runtime.platform.appVersion}] Feedback`,
             body: '',
-            diagnosticLog: log,
+            diagnosticLog: jsSummary,
           });
           return;
         }

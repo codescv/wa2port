@@ -1,6 +1,6 @@
 {
   "name": "@wa2port/host-android",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "WA2Port Android Capacitor 8 host shell.",
   "license": "MIT",
   "type": "module",

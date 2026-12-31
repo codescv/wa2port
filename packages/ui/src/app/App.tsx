@@ -90,6 +90,7 @@ function readDevPlatformParam(): 'android' | 'ios' | 'web' | undefined {
 function Wa2AppShell({ onBootReady }: { readonly onBootReady?: () => void }) {
   const store = useAppStoreApi();
   const screen = useAppStore((s) => s.screen);
+  const toast = useAppStore((s) => s.toast);
   const runtime = useAppStore((s) => s.runtime);
   const platform = runtime.platform;
   const onBootReadyRef = useRef(onBootReady);
@@ -231,6 +232,13 @@ function Wa2AppShell({ onBootReady }: { readonly onBootReady?: () => void }) {
       <CloudSyncConflictOverlay />
       <FeedbackDialog />
       <DiagLogModal />
+
+      {/* Non-game toast (e.g. Config AI sample regenerate / local pack import errors) */}
+      {screen !== 'game' && toast && (
+        <div className="wa2-toast wa2-toast--landscape" data-testid="global-toast" role="status">
+          {toast}
+        </div>
+      )}
     </div>
   );
 }

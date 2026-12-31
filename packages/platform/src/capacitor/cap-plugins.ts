@@ -34,6 +34,7 @@ export interface CapFilesystemPlugin {
     directory?: 'DATA';
   }): Promise<{ files: readonly CapFilesystemEntry[] }>;
   stat(options: { path: string; directory?: 'DATA' }): Promise<CapFilesystemEntry>;
+  getUri?(options: { path: string; directory?: 'DATA' }): Promise<{ uri: string }>;
   rename(options: {
     from: string;
     to: string;
@@ -65,4 +66,8 @@ export function getPlatformName(): 'android' | 'ios' | 'web' {
   const p = Capacitor.getPlatform();
   if (p === 'android' || p === 'ios') return p;
   return 'web';
+}
+
+export function convertFileSrc(filePath: string): string {
+  return Capacitor.convertFileSrc(filePath);
 }

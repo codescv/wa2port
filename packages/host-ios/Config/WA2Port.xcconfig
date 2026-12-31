@@ -1,7 +1,7 @@
 // WA2Port iOS app settings (WA2Port target, Debug + Release).
 // Versions move in lockstep with package.json and Android build.gradle.
-MARKETING_VERSION = 2.0.0
-CURRENT_PROJECT_VERSION = 200
+MARKETING_VERSION = 2.0.1
+CURRENT_PROJECT_VERSION = 201
 PRODUCT_BUNDLE_IDENTIFIER = com.wa2port.ios
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 

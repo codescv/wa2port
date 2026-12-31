@@ -227,4 +227,65 @@ public class Wa2AssetRangeHandlerTest {
         }
         assertArrayEquals(marker, actual);
     }
+
+    @Test
+    public void resolveLocalDataFileForRange_confinesToFilesDirMinusVibeOtaAndReadsRange() throws Exception {
+        File env = tmp.newFolder("local_data_range");
+        File filesDir = new File(env, "files");
+        File aiPackDir = new File(filesDir, "ai_pack");
+        File otaDir = new File(filesDir, "vibe_ota");
+        File outsideDir = new File(env, "shared_prefs");
+        aiPackDir.mkdirs();
+        otaDir.mkdirs();
+        outsideDir.mkdirs();
+
+        File packFile = new File(aiPackDir, "wa2-ai-pack-v1.wa2ai");
+        byte[] content = "WA2AIPK1_0123456789_PAYLOAD".getBytes(StandardCharsets.US_ASCII);
+        try (FileOutputStream fos = new FileOutputStream(packFile)) {
+            fos.write(content);
+        }
+        File otaSecret = new File(otaDir, "manifest.json");
+        try (FileOutputStream fos = new FileOutputStream(otaSecret)) {
+            fos.write("{}".getBytes(StandardCharsets.US_ASCII));
+        }
+        File outsideSecret = new File(outsideDir, "secrets.xml");
+        try (FileOutputStream fos = new FileOutputStream(outsideSecret)) {
+            fos.write("<map/>".getBytes(StandardCharsets.US_ASCII));
+        }
+        File escapingLink = new File(aiPackDir, "escape.wa2ai");
+        Files.createSymbolicLink(escapingLink.toPath(), outsideSecret.toPath());
+
+        String canonicalFilesPath = filesDir.getCanonicalPath();
+        String okPath = Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX + canonicalFilesPath + "/ai_pack/wa2-ai-pack-v1.wa2ai";
+        File resolved = Wa2AssetRangeHandler.resolveLocalDataFileForRange(filesDir, okPath, okPath);
+        assertNotNull(resolved);
+        assertEquals(packFile.getCanonicalFile(), resolved);
+
+        // Verify exact slice read using ?start=9&end=18 ("0123456789").
+        String rangeHeader = Wa2AssetRangeHandler.resolveEffectiveRangeHeader(null, "9", "18");
+        Wa2AssetRangeHandler.ByteRange range = Wa2AssetRangeHandler.parseRangeHeader(rangeHeader, resolved.length());
+        assertEquals(Wa2AssetRangeHandler.ByteRange.KIND_PARTIAL, range.kind);
+        byte[] slice = new byte[(int) range.length()];
+        try (InputStream is = new Wa2AssetRangeHandler.FileChannelRangeInputStream(resolved, range.start, range.length())) {
+            int n = is.read(slice);
+            assertEquals(10, n);
+        }
+        assertArrayEquals("0123456789".getBytes(StandardCharsets.US_ASCII), slice);
+
+        // Reject vibe_ota, outside filesDir, traversal, percent-encoded traversal, and escaping symlink.
+        String otaPath = Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX + canonicalFilesPath + "/vibe_ota/manifest.json";
+        assertNull(Wa2AssetRangeHandler.resolveLocalDataFileForRange(filesDir, otaPath, otaPath));
+
+        String outsidePath = Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX + outsideSecret.getCanonicalPath();
+        assertNull(Wa2AssetRangeHandler.resolveLocalDataFileForRange(filesDir, outsidePath, outsidePath));
+
+        String travPath = Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX + canonicalFilesPath + "/ai_pack/../../shared_prefs/secrets.xml";
+        assertNull(Wa2AssetRangeHandler.resolveLocalDataFileForRange(filesDir, travPath, travPath));
+
+        String encTravPath = Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX + canonicalFilesPath + "/ai_pack/%2e%2e/%2e%2e/shared_prefs/secrets.xml";
+        assertNull(Wa2AssetRangeHandler.resolveLocalDataFileForRange(filesDir, encTravPath, okPath));
+
+        String symlinkPath = Wa2FileAccessGuard.CAPACITOR_FILE_PREFIX + canonicalFilesPath + "/ai_pack/escape.wa2ai";
+        assertNull(Wa2AssetRangeHandler.resolveLocalDataFileForRange(filesDir, symlinkPath, symlinkPath));
+    }
 }

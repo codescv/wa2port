@@ -186,7 +186,13 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
     if resume, expectedSize > 0, existingBytes == expectedSize {
       if hasExpectedSha {
         let sha = try Self.sha256OfFile(partURL)
-        try Self.verifySha256(actual: sha, expected: normalizedExpectedSha)
+        do {
+          try Self.verifySha256(actual: sha, expected: normalizedExpectedSha)
+        } catch {
+          try? fm.removeItem(at: partURL)
+          try? fm.removeItem(at: etagURL)
+          throw error
+        }
         try Self.atomicReplace(from: partURL, to: destURL)
         try? fm.removeItem(at: etagURL)
         onProgress(expectedSize, expectedSize)
@@ -278,7 +284,13 @@ public final class Wa2HttpSessionClient: @unchecked Sendable {
       throw CapacitorPluginError(
         "Incomplete download (\(written) of \(expectedSize) bytes)", code: "INCOMPLETE_DOWNLOAD")
     }
-    try Self.verifySha256(actual: sha, expected: normalizedExpectedSha)
+    do {
+      try Self.verifySha256(actual: sha, expected: normalizedExpectedSha)
+    } catch {
+      try? fm.removeItem(at: partURL)
+      try? fm.removeItem(at: etagURL)
+      throw error
+    }
     try Self.atomicReplace(from: partURL, to: destURL)
     try? fm.removeItem(at: etagURL)
     onProgress(written, expectedSize > 0 ? expectedSize : written)

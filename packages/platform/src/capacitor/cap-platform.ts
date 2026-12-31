@@ -7,6 +7,7 @@ import {
   WA2_BUILD_NUMBER,
   type AndroidApkUpdaterClient,
   type ApkReleaseCheckResult,
+  type BinaryRangeSource,
   type FeedbackPayload,
   type FolderImportProgress,
   type LegacyMigrationReport,
@@ -29,6 +30,7 @@ import {
   Wa2Feedback,
   Wa2Native,
   Wa2PortOta,
+  convertFileSrc as defaultConvertFileSrc,
   getPlatformName,
   type CapAppPlugin,
   type CapFilesystemPlugin,
@@ -44,6 +46,41 @@ export interface CapacitorPlatformDeps {
   androidUpdater?: Wa2AndroidUpdaterPlugin;
   feedback?: Wa2FeedbackPlugin;
   fetchImpl?: FetchLike;
+  convertFileSrc?: (uri: string) => string;
+}
+
+function createMemoryRangeSource(bytes: Uint8Array): BinaryRangeSource {
+  const readSync = (offset: number, length: number): Uint8Array => {
+    if (offset < 0 || !Number.isSafeInteger(offset)) {
+      throw new RangeError(`Invalid binary range offset: ${offset}`);
+    }
+    if (!Number.isFinite(length) || length < 0) {
+      throw new RangeError(`Invalid binary range length: ${length}`);
+    }
+    const clamped = Math.min(Math.trunc(length), Math.max(0, bytes.byteLength - offset));
+    return bytes.subarray(offset, offset + clamped);
+  };
+  return {
+    size: bytes.byteLength,
+    read: async (offset, length) => readSync(offset, length),
+    readSync,
+  };
+}
+
+function isFetchableCapacitorFileUrl(url: string): boolean {
+  return /^(?:https?|capacitor):\/\//i.test(url);
+}
+
+/** Percent-encodes each path segment of a raw `convertFileSrc()` URL while keeping scheme/host/slashes intact. */
+function encodeCapacitorFileUrl(rawUrl: string): string {
+  const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+)(\/.*)$/.exec(rawUrl);
+  if (!m) return '';
+  const origin = m[1]!;
+  const encodedPath = m[2]!
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return `${origin}${encodedPath}`;
 }
 
 function isNotFoundError(err: unknown): boolean {
@@ -173,6 +210,89 @@ export function createCapacitorPlatformServices(
       }
     },
 
+    async openBinaryRangeSource(relPath: string): Promise<BinaryRangeSource | null> {
+      const path = normalizeRelPath(relPath);
+      const st = await services.statFile(path);
+      if (!st || st.size <= 0) return null;
+
+      const fetchImpl: FetchLike | undefined =
+        deps.fetchImpl ?? (typeof globalThis.fetch === 'function' ? (i, init) => globalThis.fetch(i, init) : undefined);
+      const toFileSrc = deps.convertFileSrc ?? defaultConvertFileSrc;
+
+      if (typeof fs.getUri === 'function' && fetchImpl) {
+        try {
+          const { uri } = await fs.getUri({ path, directory: 'DATA' });
+          const rawUrl = uri ? toFileSrc(uri) : '';
+          const fileUrl = rawUrl ? encodeCapacitorFileUrl(rawUrl) : '';
+          if (isFetchableCapacitorFileUrl(fileUrl)) {
+            const size = st.size;
+            const probeLen = Math.min(16, size);
+            const probeEnd = probeLen - 1;
+            const probeResp = isAndroid
+              ? await fetchImpl(`${fileUrl}?start=0&end=${probeEnd}`, {
+                  method: 'GET',
+                  cache: 'no-store',
+                })
+              : await fetchImpl(fileUrl, {
+                  method: 'GET',
+                  cache: 'no-store',
+                  headers: { Range: `bytes=0-${probeEnd}` },
+                });
+
+            if (probeResp.status === 206) {
+              const probeBytes = new Uint8Array(await probeResp.arrayBuffer());
+              if (probeBytes.byteLength === probeLen) {
+                return {
+                  size,
+                  async read(offset: number, length: number): Promise<Uint8Array> {
+                    if (offset < 0 || !Number.isSafeInteger(offset)) {
+                      throw new RangeError(`Invalid binary range offset: ${offset}`);
+                    }
+                    if (!Number.isFinite(length) || length < 0) {
+                      throw new RangeError(`Invalid binary range length: ${length}`);
+                    }
+                    const clamped = Math.min(Math.trunc(length), Math.max(0, size - offset));
+                    if (clamped === 0) return new Uint8Array(0);
+                    const end = offset + clamped - 1;
+                    const resp = isAndroid
+                      ? await fetchImpl(`${fileUrl}?start=${offset}&end=${end}`, {
+                          method: 'GET',
+                          cache: 'no-store',
+                        })
+                      : await fetchImpl(fileUrl, {
+                          method: 'GET',
+                          cache: 'no-store',
+                          headers: { Range: `bytes=${offset}-${end}` },
+                        });
+                    if (resp.status === 206) {
+                      const buf = new Uint8Array(await resp.arrayBuffer());
+                      return buf.byteLength > clamped ? buf.subarray(0, clamped) : buf;
+                    }
+                    await resp.body?.cancel().catch(() => {});
+                    throw new Error(`Local file range read failed (HTTP ${resp.status}) for ${path}`);
+                  },
+                };
+              }
+            } else if (probeResp.status === 200) {
+              // Older Android v2.0.0 native shells (before local-file Range support) ignore ?start=
+              // and stream the full binary over FileInputStream (still zero Base64 / zero bridge OOM).
+              const full = new Uint8Array(await probeResp.arrayBuffer());
+              if (full.byteLength === size) {
+                return createMemoryRangeSource(full);
+              }
+            } else {
+              await probeResp.body?.cancel().catch(() => {});
+            }
+          }
+        } catch {
+          // Fall back to readBinaryFile below (e.g. unit tests without a live WebView server).
+        }
+      }
+
+      const bytes = await services.readBinaryFile(path);
+      return bytes && bytes.byteLength > 0 ? createMemoryRangeSource(bytes) : null;
+    },
+
     async writeBinaryFileAtomic(relPath: string, data: Uint8Array): Promise<void> {
       const path = normalizeRelPath(relPath);
       await fs.writeFile({
@@ -232,8 +352,11 @@ export function createCapacitorPlatformServices(
       const onAbort = () => {
         void native.cancelDownload({ transferId: opts.transferId }).catch(() => {});
       };
-      opts.signal?.addEventListener('abort', onAbort, { once: true });
       try {
+        if (opts.signal?.aborted) {
+          throw new DOMException('Download aborted', 'AbortError');
+        }
+        opts.signal?.addEventListener('abort', onAbort, { once: true });
         return await native.downloadFile({
           transferId: opts.transferId,
           url: opts.url,

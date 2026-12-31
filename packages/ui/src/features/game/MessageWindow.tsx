@@ -35,6 +35,7 @@ function RichDialogueBlock({
   onTapJpChar,
 }: RenderedRichProps) {
   let consumed = 0;
+  let jpCharOffset = 0;
   let rubyGroupId = 0;
   const reserveRubyHeadroom = isJp && furiganaMode !== 'OFF';
 
@@ -53,8 +54,9 @@ function RichDialogueBlock({
         if (item.kind === 'run') {
           const full = codesToString(item.codes);
           const take = Math.min(full.length, visibleChars - consumed);
-          const startOffset = consumed;
+          const startOffset = jpCharOffset;
           consumed += take;
+          jpCharOffset += take;
           const slice = full.slice(0, take);
           if (!isJp || !tapToAnalyze || !onTapJpChar) {
             return <Fragment key={idx}>{slice}</Fragment>;
@@ -76,8 +78,9 @@ function RichDialogueBlock({
           const base = codesToString(item.base);
           const reading = codesToString(item.reading);
           const take = Math.min(base.length, visibleChars - consumed);
-          const startOffset = consumed;
+          const startOffset = jpCharOffset;
           consumed += take;
+          jpCharOffset += take;
           const baseSlice = base.slice(0, take);
           const myGroup = rubyGroupId++;
 

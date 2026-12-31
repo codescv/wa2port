@@ -2,6 +2,7 @@ import { useRef, useState, type ChangeEvent } from 'react';
 import { formatSceneLabel, useAppStore, useStrings } from '../../app/AppContext.js';
 import { IconCheck, IconImage, IconMail, IconWarning } from '../../components/Icons.js';
 import { CloseButton, MenuButton, OptionRow, Segmented } from '../../components/Primitives.js';
+import { buildJsDiagnosticSummary } from '../../store/app-store.js';
 
 function isValidEmail(email: string): boolean {
   const trimmed = email.trim();
@@ -17,10 +18,13 @@ function isValidEmail(email: string): boolean {
 export function FeedbackDialog() {
   const strings = useStrings();
   const open = useAppStore((s) => s.feedbackDialogOpen);
-  const platform = useAppStore((s) => s.runtime.platform);
+  const runtime = useAppStore((s) => s.runtime);
+  const platform = runtime.platform;
   const settings = useAppStore((s) => s.settings);
   const screen = useAppStore((s) => s.screen);
   const scene = useAppStore((s) => s.scene);
+  const offlinePack = useAppStore((s) => s.offlinePack);
+  const aiBreakdown = useAppStore((s) => s.aiBreakdown);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const closeFeedbackDialog = useAppStore((s) => s.closeFeedbackDialog);
 
@@ -66,7 +70,27 @@ export function FeedbackDialog() {
     setSending(true);
     setStatus(null);
     try {
-      const diagLog = includeLogs ? await platform.collectDiagnosticLog(10).catch(() => '') : '';
+      let diagLog = '';
+      if (includeLogs) {
+        const jsSummary = buildJsDiagnosticSummary({
+          runtime,
+          screen,
+          scene,
+          offlinePack,
+          aiBreakdown,
+        });
+        if (
+          platform.capabilities.supportsNativeFeedbackEmail ||
+          platform.capabilities.supportsNativeFeedbackSheet
+        ) {
+          // Native feedback plugins append their own OS/native diagnostic logs and place this string
+          // under `[WEB / JS RING BUFFER]`; avoid re-embedding `collectDiagnosticLog` twice.
+          diagLog = jsSummary;
+        } else {
+          const baseLog = await platform.collectDiagnosticLog(10).catch(() => '');
+          diagLog = baseLog ? `${baseLog}\n\n[WEB / JS RUNTIME]\n${jsSummary}` : jsSummary;
+        }
+      }
       const fullBody = [
         body.trim(),
         includeScene && inGame ? `\n[Scene: ${scene}, Mode: ${settings.windowMode}, Lang: ${settings.lang}]` : '',

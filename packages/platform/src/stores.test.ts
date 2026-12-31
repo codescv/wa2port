@@ -11,6 +11,7 @@ import {
   SettingsStore,
   UNDO_SLOT,
   checkLatestApkRelease,
+  createCapacitorPlatformServices,
   createMockPlatformServices,
   isNewerVersion,
   nextTextScalePreset,
@@ -118,6 +119,9 @@ function createFakeOpfsDir(name = 'root'): OpfsDirectoryHandleLike & {
           return {
             size: data.byteLength,
             lastModified: 1000,
+            slice(start = 0, end = data.byteLength) {
+              return new Blob([data.slice(start, end)]);
+            },
             async arrayBuffer() {
               const copy = new Uint8Array(data.byteLength);
               copy.set(data);
@@ -409,5 +413,152 @@ describe('SettingsStore, SaveStore, OPFS, ResourceSources, APK updater support',
     );
     expect(check.hasUpdate).toBe(true);
     expect(check.expectedSha256).toBe(hash);
+  });
+
+  it('Capacitor openBinaryRangeSource uses lazy ?start=&end= on Android, Range on iOS, and 200 streaming fallback on legacy Android', async () => {
+    const payload = new Uint8Array(64);
+    for (let i = 0; i < payload.length; i++) payload[i] = i;
+
+    let readFileCalled = 0;
+    const androidCalls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const androidPlatform = createCapacitorPlatformServices({
+      platform: 'android',
+      filesystem: {
+        async readFile() {
+          readFileCalled += 1;
+          throw new Error('readFile must not be called when Range source succeeds');
+        },
+        async writeFile({ path }) { return { uri: `file:///data/user/0/com.wa2port.android/files/${path}` }; },
+        async deleteFile() {},
+        async rename() {},
+        async mkdir() {},
+        async readdir() { return { files: [] }; },
+        async stat({ path }) {
+          return {
+            name: path.split('/').pop() ?? path,
+            size: payload.length,
+            ctime: 1000,
+            mtime: 1000,
+            type: 'file',
+            uri: `file:///data/user/0/com.wa2port.android/files/${path}`,
+          };
+        },
+        async getUri({ path }) {
+          return { uri: `file:///data/user/0/com.wa2port.android/files/${path}` };
+        },
+      },
+      convertFileSrc: (uri) =>
+        `https://localhost/_capacitor_file_${uri.replace(/^file:\/\//, '')}`,
+      fetchImpl: async (url, init) => {
+        androidCalls.push({ url, init });
+        const u = new URL(url);
+        const s = Number(u.searchParams.get('start'));
+        const e = Number(u.searchParams.get('end'));
+        return new Response(payload.slice(s, e + 1), { status: 206 });
+      },
+    });
+
+    const androidSrc = await androidPlatform.openBinaryRangeSource!('ai_pack/wa2-ai-pack-v1.wa2ai');
+    expect(androidSrc).not.toBeNull();
+    expect(androidSrc!.size).toBe(64);
+    const slice = await androidSrc!.read(20, 8);
+    expect(Array.from(slice)).toEqual([20, 21, 22, 23, 24, 25, 26, 27]);
+    expect(readFileCalled).toBe(0);
+    expect(androidCalls[1]!.url).toBe(
+      'https://localhost/_capacitor_file_/data/user/0/com.wa2port.android/files/ai_pack/wa2-ai-pack-v1.wa2ai?start=20&end=27',
+    );
+    expect(androidCalls[1]!.init?.headers).toBeUndefined();
+
+    // Legacy Android v2.0.0 shell fallback: HTTP 200 full stream still avoids Base64 readFile().
+    let legacyReadFileCalled = 0;
+    const legacyAndroid = createCapacitorPlatformServices({
+      platform: 'android',
+      filesystem: {
+        async readFile() {
+          legacyReadFileCalled += 1;
+          throw new Error('Base64 readFile must not be called on 200 fallback');
+        },
+        async writeFile({ path }) { return { uri: `file:///data/user/0/com.wa2port.android/files/${path}` }; },
+        async deleteFile() {},
+        async rename() {},
+        async mkdir() {},
+        async readdir() { return { files: [] }; },
+        async stat({ path }) {
+          return {
+            name: path.split('/').pop() ?? path,
+            size: payload.length,
+            ctime: 1000,
+            mtime: 1000,
+            type: 'file',
+            uri: `file:///data/user/0/com.wa2port.android/files/${path}`,
+          };
+        },
+        async getUri({ path }) {
+          return { uri: `file:///data/user/0/com.wa2port.android/files/${path}` };
+        },
+      },
+      convertFileSrc: (uri) =>
+        `https://localhost/_capacitor_file_${uri.replace(/^file:\/\//, '')}`,
+      fetchImpl: async () => new Response(payload, { status: 200 }),
+    });
+    const legacySrc = await legacyAndroid.openBinaryRangeSource!('ai_pack/wa2-ai-pack-v1.wa2ai');
+    expect(legacySrc).not.toBeNull();
+    expect(Array.from(await legacySrc!.read(10, 4))).toEqual([10, 11, 12, 13]);
+    expect(legacyReadFileCalled).toBe(0);
+
+    // iOS: encodes spaces in Application Support and sends Range: bytes= header.
+    const iosCalls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const iosPlatform = createCapacitorPlatformServices({
+      platform: 'ios',
+      filesystem: {
+        async readFile() {
+          throw new Error('readFile must not be called on iOS Range');
+        },
+        async writeFile({ path }) { return { uri: `file:///var/mobile/Application Support/WA2Port/${path}` }; },
+        async deleteFile() {},
+        async rename() {},
+        async mkdir() {},
+        async readdir() { return { files: [] }; },
+        async stat({ path }) {
+          return {
+            name: path.split('/').pop() ?? path,
+            size: payload.length,
+            ctime: 1000,
+            mtime: 1000,
+            type: 'file',
+            uri: `file:///var/mobile/Application Support/WA2Port/${path}`,
+          };
+        },
+        async getUri({ path }) {
+          return { uri: `file:///var/mobile/Application Support/WA2Port/${path}` };
+        },
+      },
+      convertFileSrc: (uri) =>
+        `capacitor://localhost/_capacitor_file_${uri.replace(/^file:\/\//, '')}`,
+      fetchImpl: async (url, init) => {
+        iosCalls.push({ url, init });
+        const range = (init?.headers as Record<string, string>)?.Range ?? '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+        expect(m).not.toBeNull();
+        return new Response(payload.slice(Number(m![1]), Number(m![2]) + 1), { status: 206 });
+      },
+    });
+    const iosSrc = await iosPlatform.openBinaryRangeSource!('ai_pack/wa2-ai-pack-v1.wa2ai');
+    expect(iosSrc).not.toBeNull();
+    expect(Array.from(await iosSrc!.read(32, 4))).toEqual([32, 33, 34, 35]);
+    expect(iosCalls[1]!.url).toBe(
+      'capacitor://localhost/_capacitor_file_/var/mobile/Application%20Support/WA2Port/ai_pack/wa2-ai-pack-v1.wa2ai',
+    );
+    expect((iosCalls[1]!.init?.headers as Record<string, string>).Range).toBe('bytes=32-35');
+  });
+
+  it('OpfsAtomicStorage.openBinaryRangeSource reads byte slices lazily', async () => {
+    const fakeRoot = createFakeOpfsDir();
+    const opfs = new OpfsAtomicStorage(async () => fakeRoot);
+    await opfs.writeBinaryAtomic('ai_pack/wa2-ai-pack-v1.wa2ai', new Uint8Array([5, 6, 7, 8, 9, 10]));
+    const src = await opfs.openBinaryRangeSource('ai_pack/wa2-ai-pack-v1.wa2ai');
+    expect(src).not.toBeNull();
+    expect(src!.size).toBe(6);
+    expect(Array.from(await src!.read(2, 3))).toEqual([7, 8, 9]);
   });
 });

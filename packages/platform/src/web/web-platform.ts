@@ -63,6 +63,7 @@ export function createWebPlatformServices(opts: WebPlatformOptions = {}): WebPla
     readTextFile: (relPath) => storage.readText(relPath),
     writeTextFileAtomic: (relPath, content) => storage.writeTextAtomic(relPath, content),
     readBinaryFile: (relPath) => storage.readBinary(relPath),
+    openBinaryRangeSource: (relPath) => storage.openBinaryRangeSource(relPath),
     writeBinaryFileAtomic: (relPath, data) => storage.writeBinaryAtomic(relPath, data),
     deleteFile: (relPath) => storage.deleteFile(relPath),
     listFiles: (relDir) => storage.listFiles(relDir),

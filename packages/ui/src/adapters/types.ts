@@ -349,12 +349,25 @@ export interface Wa2UiRuntime {
   deleteSaveSlot?(uiSlot: number): Promise<void>;
   persistSystemData?(): Promise<void>;
   flushPersistence?(): Promise<void>;
+  downloadOfflinePackFile?(opts?: {
+    onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+    signal?: AbortSignal;
+  }): Promise<OfflinePackUiState>;
+  getOfflinePackPartialBytes?(): Promise<number>;
   importOfflinePackFile?(file: File): Promise<OfflinePackUiState>;
   deleteOfflinePackFile?(): Promise<void>;
   resolveBgmPlayEvent?(slotNumber: number): import('@wa2port/engine').EngineEvent | null;
   createMovieController?(): MovieController | null;
   getDiagnostics?(): Record<string, unknown>;
   dispose?(): void;
+}
+
+export interface ExtractedAiSentence {
+  readonly text: string;
+  readonly scriptRuby: readonly {
+    readonly span: { readonly start: number; readonly end: number };
+    readonly reading: string;
+  }[];
 }
 
 export function extractPlainTextFromRich(rich: { items: readonly { kind: string; codes?: Int32Array; base?: Int32Array }[] } | null): string {
@@ -374,4 +387,69 @@ export function extractPlainTextFromRich(rich: { items: readonly { kind: string;
     }
   }
   return out;
+}
+
+/**
+ * Extracts the canonical AI-pack lookup sentence and authoritative script rubies (`<Rbase|reading>`)
+ * from a Unicode-decoded `RichText`, matching `JpSentence.fromRich()` verbatim:
+ * - Control items (`newline`, `pageBreak`, `wait`) emit NO characters so `OfflineAiPack.hash64` and
+ *   `sentenceLength` match multi-line WA2 dialogue lines.
+ * - Author rubies (`!item.auto`) are preserved as half-open UTF-16 spans into `text`.
+ */
+export function extractAiSentenceFromRich(
+  rich: {
+    items: readonly {
+      kind: string;
+      codes?: Int32Array;
+      base?: Int32Array;
+      reading?: Int32Array;
+      auto?: boolean;
+    }[];
+  } | null,
+): ExtractedAiSentence {
+  if (!rich) return { text: '', scriptRuby: [] };
+  let text = '';
+  const scriptRuby: { span: { start: number; end: number }; reading: string }[] = [];
+  for (const item of rich.items) {
+    if (item.kind === 'run' && item.codes) {
+      for (let i = 0; i < item.codes.length; i++) {
+        text += String.fromCodePoint(item.codes[i]!);
+      }
+    } else if (item.kind === 'ruby' && item.base) {
+      const start = text.length;
+      for (let i = 0; i < item.base.length; i++) {
+        text += String.fromCodePoint(item.base[i]!);
+      }
+      const end = text.length;
+      if (!item.auto && item.reading && end > start) {
+        let reading = '';
+        for (let i = 0; i < item.reading.length; i++) {
+          reading += String.fromCodePoint(item.reading[i]!);
+        }
+        const trimmed = reading.trim();
+        if (trimmed.length > 0) {
+          scriptRuby.push({ span: { start, end }, reading: trimmed });
+        }
+      }
+    }
+  }
+  return { text, scriptRuby };
+}
+
+/** Matches `JpSentence.officialCn`: `\n` -> space, collapse repeated spaces, trimmed; null when empty. */
+export function extractOfficialCnFromRich(
+  rich: { items: readonly { kind: string; codes?: Int32Array; base?: Int32Array }[] } | null,
+): string | null {
+  if (!rich) return null;
+  const s = extractPlainTextFromRich(rich).replace(/\n/g, ' ').replace(/ {2,}/g, ' ').trim();
+  return s.length > 0 ? s : null;
+}
+
+/** Matches `JpSentence.speaker`: `\n` -> space, trimmed; null when empty. */
+export function extractSpeakerFromRich(
+  rich: { items: readonly { kind: string; codes?: Int32Array; base?: Int32Array }[] } | null,
+): string | null {
+  if (!rich) return null;
+  const s = extractPlainTextFromRich(rich).replace(/\n/g, ' ').trim();
+  return s.length > 0 ? s : null;
 }

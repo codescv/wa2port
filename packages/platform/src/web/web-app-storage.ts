@@ -23,7 +23,12 @@ export interface OpfsWritableLike {
 export interface OpfsFileHandleLike {
   readonly kind: 'file';
   readonly name: string;
-  getFile(): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; size: number; lastModified: number }>;
+  getFile(): Promise<{
+    arrayBuffer(): Promise<ArrayBuffer>;
+    slice?(start?: number, end?: number): Blob;
+    size: number;
+    lastModified: number;
+  }>;
   createWritable(): Promise<OpfsWritableLike>;
   move?(destination: OpfsDirectoryHandleLike, newName: string): Promise<void>;
 }
@@ -73,6 +78,52 @@ export class OpfsAtomicStorage {
     if (!handle) return null;
     const file = await handle.getFile();
     return new Uint8Array(await file.arrayBuffer());
+  }
+
+  async openBinaryRangeSource(
+    relPath: string,
+  ): Promise<{
+    readonly size: number;
+    read(offset: number, length: number): Promise<Uint8Array>;
+    readSync?(offset: number, length: number): Uint8Array;
+  } | null> {
+    const handle = await this.getFileHandle(relPath, false);
+    if (!handle) return null;
+    const file = await handle.getFile();
+    if (file.size <= 0) return null;
+    if (typeof file.slice === 'function') {
+      const size = file.size;
+      return {
+        size,
+        async read(offset: number, length: number): Promise<Uint8Array> {
+          if (offset < 0 || !Number.isSafeInteger(offset)) {
+            throw new RangeError(`Invalid binary range offset: ${offset}`);
+          }
+          if (!Number.isFinite(length) || length < 0) {
+            throw new RangeError(`Invalid binary range length: ${length}`);
+          }
+          const clamped = Math.min(Math.trunc(length), Math.max(0, size - offset));
+          if (clamped === 0) return new Uint8Array(0);
+          return new Uint8Array(await file.slice!(offset, offset + clamped).arrayBuffer());
+        },
+      };
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const readSync = (offset: number, length: number): Uint8Array => {
+      if (offset < 0 || !Number.isSafeInteger(offset)) {
+        throw new RangeError(`Invalid binary range offset: ${offset}`);
+      }
+      if (!Number.isFinite(length) || length < 0) {
+        throw new RangeError(`Invalid binary range length: ${length}`);
+      }
+      const clamped = Math.min(Math.trunc(length), Math.max(0, bytes.byteLength - offset));
+      return bytes.subarray(offset, offset + clamped);
+    };
+    return {
+      size: bytes.byteLength,
+      read: async (offset, length) => readSync(offset, length),
+      readSync,
+    };
   }
 
   async readText(relPath: string): Promise<string | null> {
@@ -253,6 +304,40 @@ export class WebAppStorage {
       }
     }
     return this.readIdbBinary(clean);
+  }
+
+  async openBinaryRangeSource(
+    relPath: string,
+  ): Promise<{
+    readonly size: number;
+    read(offset: number, length: number): Promise<Uint8Array>;
+    readSync?(offset: number, length: number): Uint8Array;
+  } | null> {
+    const clean = normalizeRelPath(relPath);
+    if (this.opfs) {
+      try {
+        return await this.opfs.openBinaryRangeSource(clean);
+      } catch {
+        // Fallback below.
+      }
+    }
+    const bytes = await this.readIdbBinary(clean);
+    if (!bytes || bytes.byteLength === 0) return null;
+    const readSync = (offset: number, length: number): Uint8Array => {
+      if (offset < 0 || !Number.isSafeInteger(offset)) {
+        throw new RangeError(`Invalid binary range offset: ${offset}`);
+      }
+      if (!Number.isFinite(length) || length < 0) {
+        throw new RangeError(`Invalid binary range length: ${length}`);
+      }
+      const clamped = Math.min(Math.trunc(length), Math.max(0, bytes.byteLength - offset));
+      return bytes.subarray(offset, offset + clamped);
+    };
+    return {
+      size: bytes.byteLength,
+      read: async (offset, length) => readSync(offset, length),
+      readSync,
+    };
   }
 
   async writeBinaryAtomic(relPath: string, data: Uint8Array): Promise<void> {

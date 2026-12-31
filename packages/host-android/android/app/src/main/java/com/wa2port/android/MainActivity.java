@@ -369,6 +369,35 @@ public class MainActivity extends BridgeActivity {
                 || "127.0.0.1".equalsIgnoreCase(host));
     }
 
+    private boolean isAppOrigin(Uri url) {
+        String localUrlStr = getBridge() != null ? getBridge().getLocalUrl() : null;
+        Uri appOrigin = (localUrlStr != null && !localUrlStr.isEmpty())
+            ? Uri.parse(localUrlStr)
+            : Uri.parse("https://localhost");
+        String expectedScheme = appOrigin.getScheme();
+        String expectedHost = appOrigin.getHost();
+        if (expectedScheme == null || expectedHost == null) {
+            return false;
+        }
+        String reqScheme = url.getScheme();
+        String reqHost = url.getHost();
+        if (reqScheme == null || reqHost == null) {
+            return false;
+        }
+        return expectedScheme.equalsIgnoreCase(reqScheme)
+            && expectedHost.equalsIgnoreCase(reqHost)
+            && effectivePort(appOrigin) == effectivePort(url);
+    }
+
+    private static int effectivePort(Uri uri) {
+        int port = uri.getPort();
+        if (port >= 0) return port;
+        String scheme = uri.getScheme();
+        if ("https".equalsIgnoreCase(scheme)) return 443;
+        if ("http".equalsIgnoreCase(scheme)) return 80;
+        return -1;
+    }
+
     @Nullable
     private WebResourceResponse interceptLocalRequest(WebResourceRequest request) {
         if (request == null || request.getUrl() == null) return null;
@@ -388,6 +417,14 @@ public class MainActivity extends BridgeActivity {
             activeOtaDir
         )) {
             return buildForbiddenResponse();
+        }
+        // Serve range-addressed jailed filesDir requests (e.g. offline .wa2ai pack) via 64-bit FileChannel,
+        // strictly restricted to the exact Capacitor app origin (scheme + host + port).
+        if (isAppOrigin(url)) {
+            WebResourceResponse localRange = Wa2AssetRangeHandler.handleLocalDataFileRange(this, request);
+            if (localRange != null) {
+                return localRange;
+            }
         }
         return null;
     }

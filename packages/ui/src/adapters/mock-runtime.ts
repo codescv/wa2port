@@ -28,7 +28,10 @@ import {
   type Wa2AudioEngine,
 } from '@wa2port/platform';
 import {
+  extractAiSentenceFromRich,
+  extractOfficialCnFromRich,
   extractPlainTextFromRich,
+  extractSpeakerFromRich,
   type AiBreakdownData,
   type AiTestResult,
   type BgmTrackItem,
@@ -124,9 +127,8 @@ export function richTextToRubyTokens(rich: RichText): RubyToken[] {
       for (let k = 0; k < item.reading.length; k++) reading += String.fromCodePoint(item.reading[k]!);
       tokens.push({ base, ruby: reading, startChar: charPos, endChar: charPos + base.length });
       charPos += base.length;
-    } else if (item.kind === 'newline') {
-      tokens.push({ base: '\n', ruby: null, startChar: charPos, endChar: charPos + 1 });
-      charPos += 1;
+    } else if (item.kind === 'newline' || item.kind === 'pageBreak') {
+      tokens.push({ base: '\n', ruby: null, startChar: charPos, endChar: charPos });
     }
   }
   return tokens;
@@ -879,10 +881,10 @@ export function createMockUiRuntime(options: CreateMockRuntimeOptions = {}): Wa2
       );
     },
     async explainLine(line, opts): Promise<AiBreakdownData> {
-      const jpText = extractPlainTextFromRich(line.jp);
-      const cnText = extractPlainTextFromRich(line.cn);
-      const speakerJp = extractPlainTextFromRich(line.speakerJp) || null;
-      const speakerCn = extractPlainTextFromRich(line.speakerCn) || null;
+      const jpText = extractAiSentenceFromRich(line.jp).text;
+      const cnText = extractOfficialCnFromRich(line.cn) ?? '';
+      const speakerJp = extractSpeakerFromRich(line.speakerJp);
+      const speakerCn = extractSpeakerFromRich(line.speakerCn);
       const ruby = richTextToRubyTokens(line.jp);
       const source = !opts.forceOnline && opts.hasOfflinePack ? 'offline-pack' : opts.forceOnline ? 'online' : 'cached';
 
